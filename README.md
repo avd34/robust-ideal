@@ -103,7 +103,3 @@ The remaining bipolar controls and their defaults are described by `help fit_IDE
 | `fit_IDEAL(S,TE,FATHZ,F0,R2S0,MAX_ITER,OPTS)` | Hz, for older callers |
 
 The supplied fat amplitudes are used as given. Normalize them to sum to 1 if the fitted fat map should represent total fat signal at `TE=0`.
-
-## Provenance
-
-This standalone file is copied from `L:\Playground\SPURS_ROMEO_Optimization\spurs_gc_experimental\fit_IDEAL.m` (also packaged in `D:\_codes\spurs_mst_robust_ideal`). This repository contains only the robust IDEAL fitter and its documentation; SPURS, phase unwrapping, and data files are separate.

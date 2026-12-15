@@ -154,8 +154,10 @@ elseif all_options_call
         {'vector','nonempty','real','finite'},mfilename,'opts.peaksPpm');
     f_fat = double(opts.peaksPpm)*(double(opts.CF)*1e-6);
 end
+
 matrix_size = size(s0);
-numvox = prod(matrix_size(1:end-1));
+spatial_size = idealSpatialSize(matrix_size);   % always >= 2 elements
+numvox = prod(spatial_size);
 numte = matrix_size(end);
 
 if (nargin<7 && ~options_ppm_call && ~all_options_call) || isempty(opts)
@@ -501,10 +503,6 @@ if opts.use_gpu
             cm = reshape(gather(cm),[nchunk numte]);
             cr2 = gather(cr2(:));
             if first==1
-                spatial_size = matrix_size(1:end-1);
-                if numel(spatial_size)==1
-                    spatial_size = [spatial_size 1];
-                end
                 water = complex(zeros(spatial_size,class(cw)));
                 fat = complex(zeros(spatial_size,class(cf)));
                 freq = zeros(spatial_size,class(cfr));
@@ -547,7 +545,7 @@ if ~isempty(opts.initial_echoes)
         opts.progress_label,early_count);
     early_signal = reshape(s0,[numvox numte]);
     early_signal = reshape(early_signal(:,1:early_count), ...
-        [matrix_size(1:end-1) early_count]);
+        [spatial_size early_count]);
     early_opts = opts;
     early_opts.use_gpu = false;
     early_opts.robust_fit = false;
@@ -618,12 +616,6 @@ s = s0./exp(1i*2*pi*repmat(y(1,:),[numte 1]).*t);
 
 y(2:5,:) = invA(Acol01, Acol02, Acol03, Acol04, cat(1, real(s), imag(s)));
 
-% ZZZ = permute( reshape(s, [numte, matrix_size(1:end-1)]), [2:length(matrix_size), 1] );
-% www = (reshape(y(2,:),matrix_size(1:end-1)) + 1i*reshape(y(3,:),matrix_size(1:end-1)));
-% fff = (reshape(y(4,:),matrix_size(1:end-1)) + 1i*reshape(y(5,:),matrix_size(1:end-1)));
-%
-% save debug_IDEAL.mat ZZZ www fff Acol01 Acol02 Acol03 Acol04
-
 update = dy(1,:);
 
 update_rms = sqrt(sum(update.^2,2)/numvox);
@@ -658,9 +650,9 @@ while (iter<max_iter)&&(update_rms>0.1)
 
 end
 
-freq = reshape(y(1,:),matrix_size(1:end-1));
-water = reshape(y(2,:),matrix_size(1:end-1)) + 1i*reshape(y(3,:),matrix_size(1:end-1));
-fat = reshape(y(4,:),matrix_size(1:end-1)) + 1i*reshape(y(5,:),matrix_size(1:end-1));
+freq = reshape(y(1,:),spatial_size);
+water = reshape(y(2,:),spatial_size) + 1i*reshape(y(3,:),spatial_size);
+fat = reshape(y(4,:),spatial_size) + 1i*reshape(y(5,:),spatial_size);
 model = Acol01.*repmat(y(2,:),[2*numte 1]) + Acol02.*repmat(y(3,:),[2*numte 1]) + Acol03.*repmat(y(4,:),[2*numte 1]) + Acol04.*repmat(y(5,:),[2*numte 1]);
 model = model(1:end/2,:)+1i*model(end/2+1:end,:);
 model = model.*exp(1i*2*pi*repmat(y(1,:),[numte 1]).*t);
@@ -678,10 +670,6 @@ fat(isinf(fat)) = 0;
 fat(isnan(fat)) = 0;
 model(isinf(model)) = 0;
 model(isnan(model)) = 0;
-spatial_size = matrix_size(1:end-1);
-if isscalar(spatial_size)
-    spatial_size = [spatial_size 1];
-end
 R2s_fit = reshape(R2s,spatial_size);
 if progress_top_level
     idealProgress(opts,true,'IDEAL fit complete (%d iterations)',iter);
@@ -739,10 +727,7 @@ for k = 1:max_iter
         break
     end
 end
-spatial_size = matrix_size(1:end-1);
-if isscalar(spatial_size)
-    spatial_size = [spatial_size 1];
-end
+spatial_size = idealSpatialSize(matrix_size);
 freq = reshape(freq_row,spatial_size);
 R2s_fit = reshape(r2,spatial_size);
 water = reshape(w,spatial_size);
@@ -825,10 +810,7 @@ if opts.robust_fit
     [w,f,model_echo] = stabilizeR2Amplitudes( ...
         signal,p,pc,w,f,sse,opts);
 end
-spatial_size = matrix_size(1:end-1);
-if isscalar(spatial_size)
-    spatial_size = [spatial_size 1];
-end
+spatial_size = idealSpatialSize(matrix_size);
 freq = reshape(freq_row,spatial_size);
 R2s_fit = reshape(r2_row,spatial_size);
 water = reshape(w,spatial_size);
@@ -938,7 +920,7 @@ function [mask,info] = bipolarCalibrateMask(raw,te,f_fat,f0,r20,opts,matrix_size
 raw = gather(raw);
 f0 = gather(f0);
 r20 = gather(r20);
-spatial_size = matrix_size(1:end-1);
+spatial_size = idealSpatialSize(matrix_size);
 numvox = prod(spatial_size);
 numte = matrix_size(end);
 cal_echoes = opts.bipolar_calibration_echoes;
@@ -1614,7 +1596,7 @@ function [water,fat,freq,iter,model,R2s_fit,info] = fitBipolar( ...
 raw = gather(raw);
 f0 = gather(f0);
 r20 = gather(r20);
-spatial_size = matrix_size(1:end-1);
+spatial_size = idealSpatialSize(matrix_size);
 numte = matrix_size(end);
 numvox = prod(spatial_size);
 dim = opts.bipolar_readout_dim;
@@ -1972,7 +1954,6 @@ for echo = 1:numte
     sse = sse+double(sum(abs(residual).^2));
 end
 
-
 function idealProgress(opts,force,format,varargin)
 % Throttle routine iteration updates while preserving stage transitions.
 if ~opts.show_progress
@@ -1987,6 +1968,13 @@ end
 fprintf('[fit_IDEAL] %s\n',sprintf(format,varargin{:}));
 last_print = stamp;
 
+function spatial_size = idealSpatialSize(matrix_size)
+    % Spatial dimensions of [spatial... Necho] data, padded to at least two
+    % elements so the result can be passed to reshape/zeros for [Nvox Necho] input.
+    spatial_size = matrix_size(1:end-1);
+    if isscalar(spatial_size)
+        spatial_size = [spatial_size 1];
+    end
 
 function x=invA(col1, col2, col3, col4, y)
 % assemble A'*A

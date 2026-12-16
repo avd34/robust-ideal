@@ -1887,13 +1887,12 @@ if ~opts.show_progress
     return
 end
 persistent last_print
-stamp = now;
 if ~force && ~isempty(last_print) && ...
-        (stamp-last_print)*86400 < opts.progress_interval
+        toc(last_print) < opts.progress_interval
     return
 end
 fprintf('[fit_IDEAL] %s\n',sprintf(format,varargin{:}));
-last_print = stamp;
+last_print = tic;
 
 function spatial_size = idealSpatialSize(matrix_size)
     % Spatial dimensions of [spatial... Necho] data, padded to at least two

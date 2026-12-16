@@ -1,4 +1,4 @@
-function [water fat freq iter model R2s_fit bipolar ill_conditioned]= fit_IDEAL(s0, t, f_fat, f0, R2s, max_iter, opts, ppm_opts)
+function [water, fat, freq, iter, model, R2s_fit, bipolar, ill_conditioned]= fit_IDEAL(s0,t,f0,R2s,opts)
 %FIT_IDEAL Separate water and fat in complex multi-echo GRE data.
 %
 %   [W,F,FREQ,ITER,MODEL,R2S_FIT,BIPOLAR] = ...
@@ -102,58 +102,28 @@ function [water fat freq iter model R2s_fit bipolar ill_conditioned]= fit_IDEAL(
 %     BIPOLAR.intercept_rad contains one value per slice.
 %
 %   See README.md alongside this file for a complete options example.
-ppm_call = nargin == 8 || ...
-    (nargin == 7 && isnumeric(opts) && isscalar(opts) && ~isempty(opts));
-options_ppm_call = nargin == 6 && isstruct(max_iter) && ...
-    isscalar(max_iter) && isfield(max_iter,'peaksPpm');
-all_options_call = nargin == 5 && isstruct(R2s) && isscalar(R2s);
-if ppm_call
-    CF = f0;
-    f0 = R2s;
-    R2s = max_iter;
-    max_iter = opts;
-    if nargin == 8
-        opts = ppm_opts;
-    else
-        opts = struct();
-    end
-    validateattributes(CF,{'numeric'}, ...
-        {'scalar','real','finite','positive'},mfilename,'CF');
-    validateattributes(f_fat,{'numeric'}, ...
-        {'vector','nonempty','real','finite'},mfilename,'fatPpm');
-    f_fat = double(f_fat)*(double(CF)*1e-6);
-elseif options_ppm_call
-    CF = f_fat;
-    opts = max_iter;
-    if isfield(opts,'max_iter')
-        max_iter = opts.max_iter;
-    else
-        max_iter = 30;
-    end
-    validateattributes(CF,{'numeric'}, ...
-        {'scalar','real','finite','positive'},mfilename,'CF');
-    validateattributes(opts.peaksPpm,{'numeric'}, ...
-        {'vector','nonempty','real','finite'},mfilename,'opts.peaksPpm');
-    f_fat = double(opts.peaksPpm)*(double(CF)*1e-6);
-elseif all_options_call
-    opts = R2s;
-    R2s = f0;
-    f0 = f_fat;
-    if ~isfield(opts,'CF') || ~isfield(opts,'peaksPpm')
-        error('fit_IDEAL:PpmOptions', ...
-            'The five-argument call requires opts.CF and opts.peaksPpm.');
-    end
-    if isfield(opts,'max_iter')
-        max_iter = opts.max_iter;
-    else
-        max_iter = 30;
-    end
-    validateattributes(opts.CF,{'numeric'}, ...
-        {'scalar','real','finite','positive'},mfilename,'opts.CF');
-    validateattributes(opts.peaksPpm,{'numeric'}, ...
-        {'vector','nonempty','real','finite'},mfilename,'opts.peaksPpm');
-    f_fat = double(opts.peaksPpm)*(double(opts.CF)*1e-6);
+if nargin ~= 5
+    error('fit_IDEAL:CallForm', ...
+        'Use fit_IDEAL(S,TE,F0,R2S0,OPTS).');
 end
+if ~isstruct(opts) || ~isscalar(opts)
+    error('fit_IDEAL:Options','opts must be a scalar struct.');
+end
+if ~isfield(opts,'CF') || isempty(opts.CF) || ...
+        ~isfield(opts,'peaksPpm') || isempty(opts.peaksPpm)
+    error('fit_IDEAL:PpmOptions', ...
+        'opts.CF and opts.peaksPpm are required.');
+end
+validateattributes(opts.CF,{'numeric'}, ...
+    {'scalar','real','finite','positive'},mfilename,'opts.CF');
+validateattributes(opts.peaksPpm,{'numeric'}, ...
+    {'vector','nonempty','real','finite'},mfilename,'opts.peaksPpm');
+f_fat = double(opts.peaksPpm)*(double(opts.CF)*1e-6);
+
+if ~isfield(opts,'max_iter') || isempty(opts.max_iter)
+    opts.max_iter = 30;
+end
+max_iter = opts.max_iter;
 
 matrix_size = size(s0);
 spatial_size = idealSpatialSize(matrix_size);   % always >= 2 elements
@@ -165,42 +135,11 @@ if numte < 3
         'IDEAL fitting requires at least three echoes.');
 end
 
-if (nargin<7 && ~options_ppm_call && ~all_options_call) || isempty(opts)
-    opts = struct();
-end
-if nargin==6 && isstruct(max_iter) && ~options_ppm_call
-    opts = max_iter;
-    max_iter = 30;
-end
-if (nargin<6 && ~all_options_call) || isempty(max_iter)
-    max_iter = 30;
-end
-if (nargin <5) || (isempty(R2s))
+if isempty(R2s)
     R2s = zeros([1 numvox]);
 end
-if nargin<4 || isempty(f0)
+if isempty(f0)
     f0 = zeros([1 numvox]);
-end
-
-if nargin<3 || isempty(f_fat)
-    % derive chemical shift from CF
-    if ~isstruct(opts) || ~isfield(opts,'CF') || isempty(opts.CF)
-        error('fit_IDEAL:FatSpectrum', ...
-            ['No fat offsets given. Pass FATHZ in Hz, or set opts.CF ', ...
-             '(Larmor frequency, Hz) and optionally opts.peaksPpm.']);
-    end
-    validateattributes(opts.CF,{'numeric'}, ...
-        {'scalar','real','finite','positive'},mfilename,'opts.CF');
-    if isfield(opts,'peaksPpm') && ~isempty(opts.peaksPpm)
-        fat_ppm = opts.peaksPpm;
-    else
-        fat_ppm = -3.4;      % main methylene peak, single-peak model
-    end
-    f_fat = double(fat_ppm)*(double(opts.CF)*1e-6);
-end
-
-if ~isstruct(opts) || ~isscalar(opts)
-    error('fit_IDEAL:Options','opts must be a scalar struct.');
 end
 
 progress_top_level = ~isfield(opts,'progress_label');   % must come before the merge
@@ -465,8 +404,8 @@ if opts.use_gpu
             chunk_s0 = gpuArray(reshape(sflat(first:last,:),[nchunk 1 numte]));
             chunk_f0 = gpuArray(f0flat(first:last));
             chunk_r2 = gpuArray(r2flat(first:last));
-            [cw,cf,cfr,ci,cm,cr2,~,ci_bad] = fit_IDEAL(chunk_s0,t,f_fat, ...
-                chunk_f0,chunk_r2,max_iter,chunk_opts);
+            [cw,cf,cfr,ci,cm,cr2,~,ci_bad] = fit_IDEAL(chunk_s0,t,chunk_f0,chunk_r2,chunk_opts);
+
             cw = gather(cw(:));
             cf = gather(cf(:));
             cfr = gather(cfr(:));
@@ -525,8 +464,8 @@ if ~isempty(opts.initial_echoes)
     early_opts.fit_r2star = false;
     early_opts.progress_label = sprintf( ...
         '%s / early-echo seed',opts.progress_label);
-    [~,~,early_freq] = fit_IDEAL(early_signal,t(1:early_count), ...
-        f_fat,f0,R2s,max_iter,early_opts);
+    [~,~,early_freq] = fit_IDEAL(early_signal,t(1:early_count),f0,R2s,early_opts);
+
     early_freq = reshape(early_freq,[1 numvox]);
 end
 
@@ -989,6 +928,7 @@ else
     slice_pairs = [];
 end
 cal_opts = opts;
+cal_opts.max_iter = opts.bipolar_calibration_iterations;
 cal_opts.fit_bipolar = false;
 cal_opts.bipolar_calibrate = false;
 cal_opts.bipolar_mask = [];
@@ -1000,9 +940,9 @@ idealProgress(opts,true, ...
     'Bipolar calibration: first IDEAL pass (%d echoes)',cal_echoes);
 first_signal = bipolarCalibrationCorrect( ...
     flat,spatial_size,cal_echoes,index,initial_coeff);
-[first_water,first_fat] = fit_IDEAL( ...
-    first_signal,te(1:cal_echoes),f_fat,f0,r20, ...
-    opts.bipolar_calibration_iterations,cal_opts);
+[first_water,first_fat] = fit_IDEAL(first_signal,te(1:cal_echoes),f0,r20,cal_opts);
+
+
 clear first_signal
 first_fraction = abs(first_water)./(abs(first_water)+abs(first_fat)+eps);
 preliminary = base_mask & isfinite(first_fraction(:)) & ...
@@ -1022,9 +962,9 @@ if nnz(preliminary)<max(16,ceil(0.01*nnz(base_mask))) && ...
     cal_opts.progress_label = 'Bipolar calibration / repeated first pass';
     first_signal = bipolarCalibrationCorrect( ...
         flat,spatial_size,cal_echoes,index,initial_coeff);
-    [first_water,first_fat] = fit_IDEAL( ...
-        first_signal,te(1:cal_echoes),f_fat,f0,r20, ...
-        opts.bipolar_calibration_iterations,cal_opts);
+    [first_water,first_fat] = fit_IDEAL(first_signal,te(1:cal_echoes),f0,r20,cal_opts);
+
+
     clear first_signal
     first_fraction = abs(first_water)./(abs(first_water)+abs(first_fat)+eps);
     preliminary = base_mask & isfinite(first_fraction(:)) & ...
@@ -1118,9 +1058,9 @@ idealProgress(opts,true, ...
 cal_opts.progress_label = 'Bipolar calibration / second IDEAL pass';
 second_signal = bipolarCalibrationCorrect( ...
     flat,spatial_size,cal_echoes,index,refined_coeff);
-[second_water,second_fat] = fit_IDEAL( ...
-    second_signal,te(1:cal_echoes),f_fat,f0,r20, ...
-    opts.bipolar_calibration_iterations,cal_opts);
+[second_water,second_fat] = fit_IDEAL(second_signal,te(1:cal_echoes),f0,r20,cal_opts);
+
+
 clear second_signal
 second_fraction = abs(second_water)./(abs(second_water)+abs(second_fat)+eps);
 mask = base_mask & isfinite(second_fraction(:)) & ...
@@ -1190,6 +1130,7 @@ readout = double(index(sample))-(max(index)+1)/2;
 parity = (-1).^(0:numte-1);
 energy = sum(abs(double(signal)).^2,2);
 search_opts = opts;
+search_opts.max_iter = max_iter;
 search_opts.use_gpu = false;
 search_opts.show_progress = false;
 intercept = 0;
@@ -1197,9 +1138,9 @@ best_score = inf;
 for candidate = linspace(-pi/2,pi/2,9)
     phase = slope*readout+candidate;
     corrected = double(signal).*exp(-1i*phase*parity);
-    [~,~,~,~,model] = fit_IDEAL( ...
-        reshape(corrected,[count 1 numte]),te(1:numte),f_fat, ...
-        frequency,decay,max_iter,search_opts);
+    [~,~,~,~,model] = fit_IDEAL(reshape(corrected,[count 1 numte]),te(1:numte),frequency,decay,search_opts);
+
+
     residual = corrected-reshape(model,[count numte]);
     score = mean(sum(abs(residual).^2,2)./max(energy,eps));
     if isfinite(score) && score<best_score
@@ -1352,8 +1293,8 @@ for outer = 1:opts.bipolar_outer_iterations
     inner_opts.progress_label = sprintf( ...
         'Bipolar correction / slice-offset fit %d/%d', ...
         outer,opts.bipolar_outer_iterations);
-    [tw,tf,tfr,ti,tm,tr2,~,trial_bad] = fit_IDEAL( ...
-        corrected,te,f_fat,f0,r20,max_iter,inner_opts);
+    [tw,tf,tfr,ti,tm,tr2,~,trial_bad] = fit_IDEAL(corrected,te,f0,r20,inner_opts);
+
     clear corrected
     trial_model = tm;
     for echo = 1:numte
@@ -1493,9 +1434,9 @@ for slice = 1:nz
         'Bipolar correction / slice %d/%d',slice,nz);
     idealProgress(opts,true,'%s',slice_opts.progress_label);
     slice_signal = reshape(raw(:,:,slice,:),[nx ny 1 numte]);
-    [sw,sf,sfr,si,sm,sr2,bi,slice_bad] = fit_IDEAL( ...
-        slice_signal,te,f_fat,f0(:,:,slice),r20(:,:,slice), ...
-        max_iter,slice_opts);
+    [sw,sf,sfr,si,sm,sr2,bi,slice_bad] = fit_IDEAL(slice_signal,te,f0(:,:,slice),r20(:,:,slice),slice_opts);
+
+
     water(:,:,slice) = reshape(sw,[nx ny]);
     fat(:,:,slice) = reshape(sf,[nx ny]);
     freq(:,:,slice) = reshape(sfr,[nx ny]);
@@ -1539,9 +1480,9 @@ if any(~reliable)
         slice_signal = reshape(raw(:,:,slice,:),[nx ny 1 numte]);
         [corrected,~] = bipolarPhaseApply( ...
             slice_signal,coeff,index,opts.bipolar_readout_dim,-1);
-        [sw,sf,sfr,si,sm,sr2,~,slice_bad] = fit_IDEAL( ...
-            corrected,te,f_fat,f0(:,:,slice),r20(:,:,slice), ...
-            max_iter,inner_opts);
+        [sw,sf,sfr,si,sm,sr2,~,slice_bad] = fit_IDEAL(corrected,te,f0(:,:,slice),r20(:,:,slice),inner_opts);
+
+
         [raw_model,phase] = bipolarPhaseApply( ...
             sm,coeff,index,opts.bipolar_readout_dim,+1);
         water(:,:,slice) = reshape(sw,[nx ny]);
@@ -1609,7 +1550,7 @@ else
     idealProgress(opts,true,'Bipolar correction: plain IDEAL seed fit');
     inner_opts.progress_label = 'Bipolar correction / plain IDEAL seed';
     [plain_w,plain_f,plain_freq,plain_iter,plain_model,plain_r2,~,plain_bad] = ...
-        fit_IDEAL(raw,te,f_fat,f0,r20,max_iter,inner_opts);
+        fit_IDEAL(raw,te,f0,r20,inner_opts);
     plain_available = true;
     profile_f0 = plain_freq;
     invalid_seed = ~isfinite(profile_f0);
@@ -1638,8 +1579,8 @@ else
     idealProgress(opts,true,'Bipolar correction: fitting corrected echoes');
     inner_opts.progress_label = 'Bipolar correction / corrected IDEAL fit';
     [corrected,~] = bipolarPhaseApply(raw,coeff,readout_index,dim,-1);
-    [water,fat,freq,iter,model_corrected,R2s_fit,~,ill_conditioned] = fit_IDEAL( ...
-        corrected,te,f_fat,fit_seed,r20,max_iter,inner_opts);
+    [water,fat,freq,iter,model_corrected,R2s_fit,~,ill_conditioned] = fit_IDEAL(corrected,te,fit_seed,r20,inner_opts);
+
     clear corrected
 end
 [model,phase_vector] = bipolarPhaseApply( ...
@@ -1650,7 +1591,7 @@ if any(coeff ~= 0)
         idealProgress(opts,true,'Bipolar correction: plain IDEAL comparison fit');
         inner_opts.progress_label = 'Bipolar correction / comparison fit';
         [plain_w,plain_f,plain_freq,plain_iter,plain_model,plain_r2,~,plain_bad] = ...
-            fit_IDEAL(raw,te,f_fat,f0,r20,max_iter,inner_opts);
+            fit_IDEAL(raw,te,f0,r20,inner_opts);
     end
     plain_sse = bipolarMaskedSSE(raw,plain_model,fit_mask);
     if isfinite(plain_sse) && plain_sse <= best_sse
@@ -1677,8 +1618,8 @@ if compare_input_seed && any(input_coeff ~= 0)
         inner_opts.progress_label = 'Bipolar correction / alternate-seed fit';
         [input_signal,~] = bipolarPhaseApply( ...
             raw,input_coeff,readout_index,dim,-1);
-        [iw,if_,ifr,ii,im,ir2,~,input_bad] = fit_IDEAL( ...
-            input_signal,te,f_fat,f0,r20,max_iter,inner_opts);
+        [iw,if_,ifr,ii,im,ir2,~,input_bad] = fit_IDEAL(input_signal,te,f0,r20,inner_opts);
+
         clear input_signal
         [input_model,input_phase] = bipolarPhaseApply( ...
             im,input_coeff,readout_index,dim,+1);
@@ -1715,8 +1656,8 @@ for outer = 1:opts.bipolar_outer_iterations
         trial = coeff+fraction*delta;
         trial(1) = min(max(trial(1),-opts.bipolar_max_slope),opts.bipolar_max_slope);
         [trial_signal,~] = bipolarPhaseApply(raw,trial,readout_index,dim,-1);
-        [tw,tf,tfr,ti,tm,tr2,~,trial_bad] = fit_IDEAL( ...
-            trial_signal,te,f_fat,fit_seed,r20,max_iter,inner_opts);
+        [tw,tf,tfr,ti,tm,tr2,~,trial_bad] = fit_IDEAL(trial_signal,te,fit_seed,r20,inner_opts);
+
         clear trial_signal
         [trial_model,trial_phase] = bipolarPhaseApply( ...
             tm,trial,readout_index,dim,+1);

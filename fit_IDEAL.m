@@ -358,6 +358,12 @@ end
 if numel(f0) ~= numvox || numel(R2s) ~= numvox
     error('fit_IDEAL:MapSize','f0 and R2s must be scalar or one value per voxel.');
 end
+
+validateattributes(f0,{'numeric'}, ...
+    {'real','finite'},mfilename,'f0');
+validateattributes(R2s,{'numeric'}, ...
+    {'real','finite','nonnegative'},mfilename,'R2s');
+
 if opts.fit_r2star
     validateattributes(t,{'numeric'}, ...
         {'vector','real','finite','nonnegative'},mfilename,'t');
@@ -365,10 +371,6 @@ if opts.fit_r2star
         error('fit_IDEAL:R2EchoTimes', ...
             'R2* fitting requires at least three strictly increasing echo times.');
     end
-    validateattributes(f0,{'numeric'}, ...
-        {'real','finite'},mfilename,'f0');
-    validateattributes(R2s,{'numeric'}, ...
-        {'real','finite','nonnegative'},mfilename,'R2s');
 end
 if opts.robust_fit || ~isempty(opts.initial_echoes)
     validateattributes(t,{'numeric'}, ...
@@ -658,7 +660,7 @@ for k = 1:max_iter
     delta_freq(~isfinite(delta_freq)) = 0;
     old_freq = freq_row;
     step = ones(size(freq_row),'like',freq_row);
-    accepted = (freq_row ~= freq_row);
+    accepted = false(size(freq_row),'like',freq_row);
     for backtrack = 1:8
         trial_freq = freq_row+step.*delta_freq;
         [~,~,~,~,~,~,trial_sse] = r2LinearFit( ...
@@ -734,7 +736,7 @@ for k = 1:max_iter
     old_freq = freq_row;
     old_r2 = r2_row;
     step = ones(size(freq_row),'like',freq_row);
-    accepted = (freq_row ~= freq_row);
+    accepted = false(size(freq_row),'like',freq_row);
     for backtrack = 1:8
         trial_freq = freq_row+step.*delta_freq;
         trial_r2 = min(max(0,r2_row+step.*delta_r2),max_r2star);

@@ -176,9 +176,24 @@ end
 if nargin<4 || isempty(f0)
     f0 = zeros([1 numvox]);
 end
+
 if nargin<3 || isempty(f_fat)
-    f_fat = -420;
+    % derive chemical shift from CF
+    if ~isstruct(opts) || ~isfield(opts,'CF') || isempty(opts.CF)
+        error('fit_IDEAL:FatSpectrum', ...
+            ['No fat offsets given. Pass FATHZ in Hz, or set opts.CF ', ...
+             '(Larmor frequency, Hz) and optionally opts.peaksPpm.']);
+    end
+    validateattributes(opts.CF,{'numeric'}, ...
+        {'scalar','real','finite','positive'},mfilename,'opts.CF');
+    if isfield(opts,'peaksPpm') && ~isempty(opts.peaksPpm)
+        fat_ppm = opts.peaksPpm;
+    else
+        fat_ppm = -3.4;      % main methylene peak, single-peak model
+    end
+    f_fat = double(fat_ppm)*(double(opts.CF)*1e-6);
 end
+
 if ~isstruct(opts) || ~isscalar(opts)
     error('fit_IDEAL:Options','opts must be a scalar struct.');
 end

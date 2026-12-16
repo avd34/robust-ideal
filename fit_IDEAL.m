@@ -354,6 +354,12 @@ validateattributes(max_iter,{'numeric'}, ...
 if numel(t) ~= numte
     error('fit_IDEAL:EchoTimes','t must have one value per echo.');
 end
+
+if isnumeric(t) && isreal(t) && all(isfinite(t(:))) && max(t(:)) > 0.5
+    warning('fit_IDEAL:EchoTimeUnits', ...
+        'Echo times exceed 0.5 seconds; check whether TE was supplied in milliseconds.');
+end
+
 if isscalar(f0) && numvox>1
     f0 = repmat(f0,[1 numvox]);
 end

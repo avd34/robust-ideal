@@ -160,6 +160,11 @@ spatial_size = idealSpatialSize(matrix_size);   % always >= 2 elements
 numvox = prod(spatial_size);
 numte = matrix_size(end);
 
+if numte < 3
+    error('fit_IDEAL:EchoCount', ...
+        'IDEAL fitting requires at least three echoes.');
+end
+
 if (nargin<7 && ~options_ppm_call && ~all_options_call) || isempty(opts)
     opts = struct();
 end

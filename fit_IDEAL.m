@@ -232,7 +232,11 @@ validateattributes(f_fat,{'numeric'}, ...
     {'vector','nonempty','real','finite'},mfilename,'f_fat');
 f_fat = double(f_fat(:).');
 if isempty(opts.fat_amplitudes)
-    fat_amplitudes = ones(1,numel(f_fat))/numel(f_fat);
+    if numel(f_fat) > 1
+        error('fit_IDEAL:FatAmplitudes', ...
+            'Supply opts.fat_amplitudes when specifying multiple fat peaks.');
+    end
+    fat_amplitudes = 1;
 else
     validateattributes(opts.fat_amplitudes,{'numeric'}, ...
         {'vector','nonempty','finite'},mfilename,'opts.fat_amplitudes');
@@ -246,6 +250,7 @@ else
             'At least one fat amplitude must be nonzero.');
     end
 end
+opts.fat_amplitudes = fat_amplitudes;
 validateattributes(opts.use_gpu,{'logical','numeric'}, ...
     {'scalar','real','finite'},mfilename,'opts.use_gpu');
 validateattributes(opts.show_progress,{'logical','numeric'}, ...
@@ -1800,9 +1805,7 @@ freq = double(f0(sample));
 r2 = double(r20(sample));
 readout = double(index(sample))-(max(index)+1)/2;
 energy = sum(abs(echoes).^2,2);
-if isempty(fat_amplitudes)
-    fat_amplitudes = ones(1,numel(f_fat))/numel(f_fat);
-end
+
 fat_basis = sum(fat_amplitudes(:).* ...
     exp(1i*2*pi*f_fat(:).*te(:).'),1).';
 parity = (-1).^(0:numel(te)-1);

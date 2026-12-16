@@ -679,7 +679,7 @@ for k = 1:max_iter
     delta_freq(~isfinite(delta_freq)) = 0;
     old_freq = freq_row;
     step = ones(size(freq_row),'like',freq_row);
-    accepted = false(size(freq_row),'like',freq_row);
+    accepted = zeros(size(freq_row),'like',freq_row) ~= 0;
     for backtrack = 1:8
         trial_freq = freq_row+step.*delta_freq;
         [~,~,~,~,~,~,trial_sse] = r2LinearFit( ...
@@ -756,7 +756,7 @@ for k = 1:max_iter
     old_freq = freq_row;
     old_r2 = r2_row;
     step = ones(size(freq_row),'like',freq_row);
-    accepted = false(size(freq_row),'like',freq_row);
+    accepted = zeros(size(freq_row),'like',freq_row) ~= 0;
     for backtrack = 1:8
         trial_freq = freq_row+step.*delta_freq;
         trial_r2 = min(max(0,r2_row+step.*delta_r2),max_r2star);

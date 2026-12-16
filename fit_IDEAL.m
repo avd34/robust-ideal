@@ -523,10 +523,12 @@ if ~isempty(early_freq)
         r2LinearFit(signal,te,fat_basis,freq_row,r2);
 end
 iter = 0;
+% Jacobian arrays below contain only the live columns, in index order.
+live = reshape(find(true(size(sse),'like',bad_det)),1,[]);
 for k = 1:max_iter
     idealProgress(opts,false,'%s: iteration %d/%d (fixed R2*)', ...
         opts.progress_label,k,max_iter);
-    jac = 1i*2*pi*te.*model_echo;
+    jac = 1i*2*pi*te.*model_echo(:,live);
     b1 = sum(conj(p).*jac,1);
     b2 = sum(conj(pc).*jac,1);
     u1 = (g22.*b1-g12.*b2)./detG;
@@ -537,30 +539,43 @@ for k = 1:max_iter
     delta_freq(~isfinite(delta_freq)) = 0;
     old_freq = freq_row;
     if opts.robust_fit
-        step = ones(size(freq_row),'like',freq_row);
-        accepted = zeros(size(freq_row),'like',freq_row) ~= 0;
-
+        pending = reshape(find(delta_freq ~= 0),1,[]);
         for backtrack = 1:8
-            trial_freq = freq_row+step.*delta_freq;
+            if isempty(pending), break, end
+            idx = live(pending);
+            step = 2^(1-backtrack);
+            trial_freq = freq_row(idx)+step.*delta_freq(pending);
             [~,~,~,~,~,~,trial_sse] = r2LinearFit( ...
-                signal,te,fat_basis,trial_freq,r2);
-
-            improved = ~accepted & isfinite(trial_sse) & trial_sse < sse;
-            freq_row(improved) = trial_freq(improved);
-            accepted = accepted | improved;
-
-            if gather(all(accepted))
-                break
-            end
-
-            step(~accepted) = step(~accepted)/2;
+                signal(:,idx),te,fat_basis,trial_freq,r2(idx));
+            improved = isfinite(trial_sse) & trial_sse < sse(idx);
+            keep = idx(improved);
+            freq_row(keep) = trial_freq(improved);
+            pending = pending(~improved);
         end
     else
-        freq_row = freq_row + delta_freq;
+        if k == 1
+            freq_row = freq_row + delta_freq;
+        else
+            freq_row(live) = freq_row(live) + delta_freq;
+        end
     end
-    [p,pc,w,f,model_echo,residual,sse,g11,g12,g22,detG,bad_det] = ...
-        r2LinearFit(signal,te,fat_basis,freq_row,r2);
+    % A stationary voxel would repeat the same solve on the next pass.
+    % Preserve MATLAB precision promotion on the first unconstrained update.
+    if k == 1 && ~opts.robust_fit
+        moved = true(size(bad_det),'like',bad_det);
+    else
+        moved = freq_row ~= old_freq;
+    end
+    live = reshape(find(moved),1,[]);
     iter = k;
+    if isempty(live), break, end
+    [p,pc,wa,fa,ma,residual,ea,g11,g12,g22,detG,ba] = ...
+        r2LinearFit(signal(:,live),te,fat_basis,freq_row(live),r2(live));
+    w(live) = wa;
+    f(live) = fa;
+    model_echo(:,live) = ma;
+    sse(live) = ea;
+    bad_det(live) = ba;
     if opts.robust_fit
         freq_step_rms = sqrt(sum((freq_row-old_freq).^2,2)/numvox);
         converged = freq_step_rms < 0.01;
@@ -609,12 +624,18 @@ if ~isempty(early_freq)
     [p,pc,w,f,model_echo,residual,sse,g11,g12,g22,detG,bad_det] = ...
         r2LinearFit(signal,te,fat_basis,freq_row,r2_row,ridge_ratio);
 end
+if opts.robust_fit
+    all_p = p;
+    all_pc = pc;
+end
 iter = 0;
+% Jacobian arrays below contain only the live columns, in index order.
+live = reshape(find(true(size(sse),'like',bad_det)),1,[]);
 for k = 1:max_iter
     idealProgress(opts,false,'%s: iteration %d/%d (fitting R2*)', ...
         opts.progress_label,k,max_iter);
     % d(model)/d(1i*2*pi*freq-R2*) = te .* model.
-    jac = te.*model_echo;
+    jac = te.*model_echo(:,live);
     b1 = sum(conj(p).*jac,1);
     b2 = sum(conj(pc).*jac,1);
     u1 = (g22.*b1-g12.*b2)./detG;
@@ -627,25 +648,37 @@ for k = 1:max_iter
     delta_r2 = -real(delta);
     old_freq = freq_row;
     old_r2 = r2_row;
-    step = ones(size(freq_row),'like',freq_row);
-    accepted = zeros(size(freq_row),'like',freq_row) ~= 0;
+    pending = reshape(find(delta_freq ~= 0 | delta_r2 ~= 0),1,[]);
     for backtrack = 1:8
-        trial_freq = freq_row+step.*delta_freq;
-        trial_r2 = min(max(0,r2_row+step.*delta_r2),max_r2star);
+        if isempty(pending), break, end
+        idx = live(pending);
+        step = 2^(1-backtrack);
+        trial_freq = freq_row(idx)+step.*delta_freq(pending);
+        trial_r2 = min(max(0,r2_row(idx)+step.*delta_r2(pending)),max_r2star);
         [~,~,~,~,~,~,trial_sse] = r2LinearFit( ...
-            signal,te,fat_basis,trial_freq,trial_r2,ridge_ratio);
-        improved = ~accepted & isfinite(trial_sse) & trial_sse < sse;
-        freq_row(improved) = trial_freq(improved);
-        r2_row(improved) = trial_r2(improved);
-        accepted = accepted | improved;
-        if gather(all(accepted))
-            break
-        end
-        step(~accepted) = step(~accepted)/2;
+            signal(:,idx),te,fat_basis,trial_freq,trial_r2,ridge_ratio);
+        improved = isfinite(trial_sse) & trial_sse < sse(idx);
+        keep = idx(improved);
+        freq_row(keep) = trial_freq(improved);
+        r2_row(keep) = trial_r2(improved);
+        pending = pending(~improved);
     end
-    [p,pc,w,f,model_echo,residual,sse,g11,g12,g22,detG,bad_det] = ...
-        r2LinearFit(signal,te,fat_basis,freq_row,r2_row,ridge_ratio);
+    % A stationary voxel would repeat the same solve on the next pass.
+    moved = freq_row ~= old_freq | r2_row ~= old_r2;
+    live = reshape(find(moved),1,[]);
     iter = k;
+    if isempty(live), break, end
+    [p,pc,wa,fa,ma,residual,ea,g11,g12,g22,detG,ba] = ...
+        r2LinearFit(signal(:,live),te,fat_basis,freq_row(live),r2_row(live),ridge_ratio);
+    w(live) = wa;
+    f(live) = fa;
+    model_echo(:,live) = ma;
+    sse(live) = ea;
+    bad_det(live) = ba;
+    if opts.robust_fit
+        all_p(:,live) = p;
+        all_pc(:,live) = pc;
+    end
     freq_step_rms = sqrt(sum((freq_row-old_freq).^2,2)/numvox);
     r2_step_rms = sqrt(sum((r2_row-old_r2).^2,2)/numvox);
     if gather(freq_step_rms) < 0.01 && gather(r2_step_rms) < 0.1
@@ -654,7 +687,7 @@ for k = 1:max_iter
 end
 if opts.robust_fit
     [w,f,model_echo,bad_det] = stabilizeR2Amplitudes( ...
-        signal,p,pc,w,f,sse,bad_det,opts);
+        signal,all_p,all_pc,w,f,sse,bad_det,opts);
 end
 spatial_size = idealSpatialSize(matrix_size);
 freq = reshape(freq_row,spatial_size);
@@ -711,6 +744,17 @@ model = p.*w+pc.*f;
 if ~gather(any(hot)) || opts.amplitude_error_budget == 0
     return
 end
+idx = reshape(find(hot),1,[]);
+% Keep GPU vector arithmetic when a multi-voxel chunk has one hot voxel.
+duplicate = isa(signal,'gpuArray') && numel(idx)==1 && numel(w)>1;
+if duplicate
+    idx = [idx idx];
+end
+signal = signal(:,idx);
+p = p(:,idx);
+pc = pc(:,idx);
+signal_max = signal_max(idx);
+sse = sse(idx);
 energy = sum(abs(signal).^2,1);
 limit = sse+opts.amplitude_error_budget.*energy;
 g11 = sum(abs(p).^2,1);
@@ -726,29 +770,32 @@ for k = 1:20
     [trial_w,trial_f,~,trial_sse] = ridgeSolve( ...
         signal,p,pc,g11,g12,g22,b1,b2,scale,ridge_ratio);
     trial_ratio = (abs(trial_w)+abs(trial_f))./max(signal_max,eps);
-    keep_increasing = hot & isfinite(trial_sse) & ...
+    keep_increasing = isfinite(trial_sse) & ...
         trial_sse <= limit & trial_ratio > opts.max_amplitude_ratio;
     low(keep_increasing) = ridge_ratio(keep_increasing);
-    high(hot & ~keep_increasing) = ridge_ratio(hot & ~keep_increasing);
+    high(~keep_increasing) = ridge_ratio(~keep_increasing);
 end
 [trial_w,trial_f,~,trial_sse,trial_bad] = ridgeSolve( ...
     signal,p,pc,g11,g12,g22,b1,b2,scale,low);
 [high_w,high_f,~,high_sse,high_bad] = ridgeSolve( ...
     signal,p,pc,g11,g12,g22,b1,b2,scale,high);
 high_ratio = (abs(high_w)+abs(high_f))./max(signal_max,eps);
-use_high = hot & isfinite(high_sse) & high_sse <= limit & ...
+use_high = isfinite(high_sse) & high_sse <= limit & ...
     high_ratio <= opts.max_amplitude_ratio;
 trial_w(use_high) = high_w(use_high);
 trial_f(use_high) = high_f(use_high);
 trial_sse(use_high) = high_sse(use_high);
 trial_bad(use_high) = high_bad(use_high);
-use_trial = hot & isfinite(trial_sse) & trial_sse <= limit & ...
-    (abs(trial_w)+abs(trial_f) < abs(w)+abs(f));
-w(use_trial) = trial_w(use_trial);
-f(use_trial) = trial_f(use_trial);
-bad_det(use_trial) = trial_bad(use_trial);
-
-model = p.*w+pc.*f;
+use_trial = isfinite(trial_sse) & trial_sse <= limit & ...
+    (abs(trial_w)+abs(trial_f) < abs(w(idx))+abs(f(idx)));
+if duplicate
+    use_trial(end) = false;
+end
+keep = idx(use_trial);
+w(keep) = trial_w(use_trial);
+f(keep) = trial_f(use_trial);
+bad_det(keep) = trial_bad(use_trial);
+model(:,keep) = p(:,use_trial).*w(keep)+pc(:,use_trial).*f(keep);
 
 
 function [w,f,model,sse,bad_det] = ridgeSolve( ...

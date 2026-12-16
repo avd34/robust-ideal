@@ -142,7 +142,7 @@ if isempty(f0)
     f0 = zeros([1 numvox]);
 end
 
-progress_top_level = ~isfield(opts,'progress_label');   % must come before the merge
+
 
 defaults = idealDefaultOptions(numte);
 known = [fieldnames(defaults); {'CF';'peaksPpm';'max_iter'}];
@@ -166,6 +166,11 @@ for k = 1:numel(names)
         opts.(names{k}) = defaults.(names{k});
     end
 end
+
+progress_top_level = ~opts.internal_call_;
+
+% All subsequent recursive calls inherit this flag.
+opts.internal_call_ = true;
 
 validateattributes(f_fat,{'numeric'}, ...
     {'vector','nonempty','real','finite'},mfilename,'f_fat');
@@ -357,7 +362,9 @@ if opts.fit_bipolar
     if exist('calibration','var')
         bipolar.calibration = calibration;
     end
-    idealProgress(opts,true,'Bipolar fit complete');
+    if progress_top_level
+        idealProgress(opts,true,'Bipolar fit complete');
+    end
     return
 end
 
@@ -444,7 +451,9 @@ if opts.use_gpu
                 vox_per_chunk);
         end
     end
-    idealProgress(opts,true,'%s: GPU fit complete',opts.progress_label);
+    if progress_top_level
+        idealProgress(opts,true,'%s: GPU fit complete',opts.progress_label);
+    end
     return
 end
 
@@ -1912,6 +1921,7 @@ function defaults = idealDefaultOptions(numte)
         'show_progress',          true, ...
         'progress_interval',      2, ...
         'progress_label',         'IDEAL fitting', ...
+        'internal_call_',         false, ...
         'fat_amplitudes',         [], ...
         'fit_r2star',             false, ...
         'robust_fit',             false, ...

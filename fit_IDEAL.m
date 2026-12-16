@@ -182,95 +182,32 @@ end
 if ~isstruct(opts) || ~isscalar(opts)
     error('fit_IDEAL:Options','opts must be a scalar struct.');
 end
-if ~isfield(opts,'use_gpu') || isempty(opts.use_gpu)
-    opts.use_gpu = false;
+
+progress_top_level = ~isfield(opts,'progress_label');   % must come before the merge
+
+defaults = idealDefaultOptions(numte);
+known = [fieldnames(defaults); {'CF';'peaksPpm';'max_iter'}];
+unknown = setdiff(fieldnames(opts),known);   % case-sensitive, like field access
+for k = 1:numel(unknown)
+    hint = idealClosestOption(unknown{k},known);
+    if isempty(hint)
+        warning('fit_IDEAL:UnknownOption', ...
+            'Ignoring unknown option opts.%s.',unknown{k});
+    else
+        warning('fit_IDEAL:UnknownOption', ...
+            'Ignoring unknown option opts.%s. Did you mean opts.%s?', ...
+            unknown{k},hint);
+    end
 end
-if ~isfield(opts,'gpu_chunk_bytes')
-    opts.gpu_chunk_bytes = [];
+opts = rmfield(opts,unknown);   % recursive calls then get a clean struct
+
+names = fieldnames(defaults);
+for k = 1:numel(names)
+    if ~isfield(opts,names{k}) || isempty(opts.(names{k}))
+        opts.(names{k}) = defaults.(names{k});
+    end
 end
-if ~isfield(opts,'show_progress') || isempty(opts.show_progress)
-    opts.show_progress = true;
-end
-if ~isfield(opts,'progress_interval') || isempty(opts.progress_interval)
-    opts.progress_interval = 2;
-end
-progress_top_level = ~isfield(opts,'progress_label');
-if ~isfield(opts,'progress_label') || isempty(opts.progress_label)
-    opts.progress_label = 'IDEAL fitting';
-end
-if ~isfield(opts,'fat_amplitudes')
-    opts.fat_amplitudes = [];
-end
-if ~isfield(opts,'fit_r2star') || isempty(opts.fit_r2star)
-    opts.fit_r2star = false;
-end
-if ~isfield(opts,'robust_fit') || isempty(opts.robust_fit)
-    opts.robust_fit = false;
-end
-if ~isfield(opts,'initial_echoes')
-    opts.initial_echoes = [];
-end
-if ~isfield(opts,'max_r2star')
-    opts.max_r2star = [];
-end
-if ~isfield(opts,'amplitude_ridge') || isempty(opts.amplitude_ridge)
-    opts.amplitude_ridge = 1e-4;
-end
-if ~isfield(opts,'max_amplitude_ratio') || isempty(opts.max_amplitude_ratio)
-    opts.max_amplitude_ratio = 5;
-end
-if ~isfield(opts,'amplitude_error_budget') || isempty(opts.amplitude_error_budget)
-    opts.amplitude_error_budget = 0.05;
-end
-if ~isfield(opts,'fit_bipolar') || isempty(opts.fit_bipolar)
-    opts.fit_bipolar = false;
-end
-if ~isfield(opts,'bipolar_readout_dim') || isempty(opts.bipolar_readout_dim)
-    opts.bipolar_readout_dim = 1;
-end
-if ~isfield(opts,'bipolar_mask')
-    opts.bipolar_mask = [];
-end
-if ~isfield(opts,'bipolar_phase0')
-    opts.bipolar_phase0 = [];
-end
-if ~isfield(opts,'bipolar_echo_index') || isempty(opts.bipolar_echo_index)
-    opts.bipolar_echo_index = 2;
-end
-if ~isfield(opts,'bipolar_max_slope') || isempty(opts.bipolar_max_slope)
-    opts.bipolar_max_slope = 0.1;
-end
-if ~isfield(opts,'bipolar_outer_iterations') || isempty(opts.bipolar_outer_iterations)
-    opts.bipolar_outer_iterations = 1;
-end
-if ~isfield(opts,'bipolar_init_voxels') || isempty(opts.bipolar_init_voxels)
-    opts.bipolar_init_voxels = 512;
-end
-if ~isfield(opts,'bipolar_per_slice') || isempty(opts.bipolar_per_slice)
-    opts.bipolar_per_slice = false;
-end
-if ~isfield(opts,'bipolar_shared_slope') || isempty(opts.bipolar_shared_slope)
-    opts.bipolar_shared_slope = true;
-end
-if ~isfield(opts,'bipolar_calibrate') || isempty(opts.bipolar_calibrate)
-    opts.bipolar_calibrate = false;
-end
-if ~isfield(opts,'bipolar_calibration_echoes') || ...
-        isempty(opts.bipolar_calibration_echoes)
-    opts.bipolar_calibration_echoes = min(5,numte);
-end
-if ~isfield(opts,'bipolar_calibration_iterations') || ...
-        isempty(opts.bipolar_calibration_iterations)
-    opts.bipolar_calibration_iterations = 30;
-end
-if ~isfield(opts,'bipolar_calibration_water_threshold') || ...
-        isempty(opts.bipolar_calibration_water_threshold)
-    opts.bipolar_calibration_water_threshold = 0.90;
-end
-if ~isfield(opts,'bipolar_calibration_preliminary_threshold') || ...
-        isempty(opts.bipolar_calibration_preliminary_threshold)
-    opts.bipolar_calibration_preliminary_threshold = 0.85;
-end
+
 validateattributes(f_fat,{'numeric'}, ...
     {'vector','nonempty','real','finite'},mfilename,'f_fat');
 f_fat = double(f_fat(:).');
@@ -1975,6 +1912,74 @@ function spatial_size = idealSpatialSize(matrix_size)
     if isscalar(spatial_size)
         spatial_size = [spatial_size 1];
     end
+
+function defaults = idealDefaultOptions(numte)
+    % Every recognized option and its default. An option missing from opts, or
+    % supplied empty, takes this value. Adding an option here also makes its
+    % name valid for the unknown-option check.
+    defaults = struct( ...
+        'use_gpu',                false, ...
+        'gpu_chunk_bytes',        [], ...
+        'show_progress',          true, ...
+        'progress_interval',      2, ...
+        'progress_label',         'IDEAL fitting', ...
+        'fat_amplitudes',         [], ...
+        'fit_r2star',             false, ...
+        'robust_fit',             false, ...
+        'initial_echoes',         [], ...
+        'max_r2star',             [], ...
+        'amplitude_ridge',        1e-4, ...
+        'max_amplitude_ratio',    5, ...
+        'amplitude_error_budget', 0.05, ...
+        'fit_bipolar',            false, ...
+        'bipolar_readout_dim',    1, ...
+        'bipolar_mask',           [], ...
+        'bipolar_phase0',         [], ...
+        'bipolar_echo_index',     2, ...
+        'bipolar_max_slope',      0.1, ...
+        'bipolar_outer_iterations', 1, ...
+        'bipolar_init_voxels',    512, ...
+        'bipolar_per_slice',      false, ...
+        'bipolar_shared_slope',   true, ...
+        'bipolar_calibrate',      false, ...
+        'bipolar_calibration_echoes', min(5,numte), ...
+        'bipolar_calibration_iterations', 30, ...
+        'bipolar_calibration_water_threshold', 0.90, ...
+        'bipolar_calibration_preliminary_threshold', 0.85);
+
+function hint = idealClosestOption(name,known)
+    % Case-only differences first (fit_r2Star), then small spelling errors
+    % (bipolar_calibration_echos).
+    hint = '';
+    same_case = known(strcmpi(name,known));
+    if ~isempty(same_case)
+        hint = same_case{1};
+        return
+    end
+    best = inf;
+    for k = 1:numel(known)
+        d = idealEditDistance(lower(name),lower(known{k}));
+        if d < best
+            best = d;
+            hint = known{k};
+        end
+    end
+    if best > max(2,round(0.25*numel(name)))
+        hint = '';   % nothing close enough to suggest
+    end
+    
+function d = idealEditDistance(a,b)
+% Levenshtein distance. MATLAB's editDistance needs the Text Analytics Toolbox.
+previous = 0:numel(b);
+for i = 1:numel(a)
+    current = [i zeros(1,numel(b))];
+    for j = 1:numel(b)
+        current(j+1) = min([previous(j+1)+1, current(j)+1, ...
+            previous(j)+(a(i)~=b(j))]);
+    end
+    previous = current;
+end
+d = previous(end);
 
 function x=invA(col1, col2, col3, col4, y)
 % assemble A'*A

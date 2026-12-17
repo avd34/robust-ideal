@@ -247,6 +247,8 @@ function [water, fat, freq, iter, model, R2s_fit, bipolar, ill_conditioned, iFie
 %       Missing or empty optional fields take their default values.
 %
 %   See README.md for usage examples and additional algorithm details.
+% ─── Check required inputs ───────────────────────────────────────────────────
+
 if nargin ~= 5
     error('fit_IDEAL:CallForm', ...
         'Use fit_IDEAL(S,TE,F0,R2S0,OPTS).');
@@ -265,16 +267,18 @@ validateattributes(opts.peaksPpm,{'numeric'}, ...
     {'vector','nonempty','real','finite'},mfilename,'opts.peaksPpm');
 f_fat = double(opts.peaksPpm)*(double(opts.CF)*1e-6);
 
-matrix_size = size(s0);
+% The last dimension holds echoes. All preceding dimensions are spatial.
+matrix_size  = size(s0);
 spatial_size = idealSpatialSize(matrix_size);   % always >= 2 elements
-numvox = prod(spatial_size);
-numte = matrix_size(end);
+numvox       = prod(spatial_size);
+numte        = matrix_size(end);
 
 if numte < 3
     error('fit_IDEAL:EchoCount', ...
         'IDEAL fitting requires at least three echoes.');
 end
 
+% Use zero maps for empty initial values.
 if isempty(R2s)
     R2s = zeros([1 numvox]);
 end
@@ -332,9 +336,9 @@ defaults.bipolar_calibration_water_threshold       = 0.90;         % Final water
 defaults.progress_label = 'IDEAL fitting';
 defaults.internal_call_ = false;
 
-% Check option names before applying defaults
-known = [fieldnames(defaults); {'CF';'peaksPpm'}];
+% ─── 2) Apply user options ───────────────────────────────────────────────────
 
+known = [fieldnames(defaults); {'CF';'peaksPpm'}];
 unknown = setdiff(fieldnames(opts),known);   % case-sensitive, like field access
 for k = 1:numel(unknown)
     hint = idealClosestOption(unknown{k},known);
@@ -349,6 +353,7 @@ for k = 1:numel(unknown)
 end
 opts = rmfield(opts,unknown);   % recursive calls then get a clean struct
 
+% Keep explicit values such as false and 0.
 names = fieldnames(defaults);
 for k = 1:numel(names)
     if ~isfield(opts,names{k}) || isempty(opts.(names{k}))
@@ -356,13 +361,14 @@ for k = 1:numel(names)
     end
 end
 
+% Only the outer call prints overall progress.
 progress_top_level = ~opts.internal_call_;
-
 max_iter = opts.max_iter;
-
-% All subsequent recursive calls inherit this flag.
 opts.internal_call_ = true;
 
+% ─── 3) Prepare the fat spectrum ─────────────────────────────────────────────
+
+% Keep the offsets and amplitudes in the same peak order.
 validateattributes(f_fat,{'numeric'}, ...
     {'vector','nonempty','real','finite'},mfilename,'f_fat');
 f_fat = double(f_fat(:).');
@@ -386,12 +392,18 @@ else
     end
 end
 opts.fat_amplitudes = fat_amplitudes;
+
+% ─── 4) Validate fitting options ─────────────────────────────────────────────
+
+% GPU and progress settings
 validateattributes(opts.use_gpu,{'logical','numeric'}, ...
     {'scalar','real','finite'},mfilename,'opts.use_gpu');
 validateattributes(opts.show_progress,{'logical','numeric'}, ...
     {'scalar','real','finite'},mfilename,'opts.show_progress');
 validateattributes(opts.progress_interval,{'numeric'}, ...
     {'scalar','real','finite','nonnegative'},mfilename,'opts.progress_interval');
+
+% Field and R2* initialization
 validateattributes(opts.fit_r2star,{'logical','numeric'}, ...
     {'scalar','real','finite'},mfilename,'opts.fit_r2star');
 validateattributes(opts.robust_fit,{'logical','numeric'}, ...
@@ -412,12 +424,16 @@ if ~isempty(opts.max_r2star)
     validateattributes(opts.max_r2star,{'numeric'}, ...
         {'scalar','real','finite','positive'},mfilename,'opts.max_r2star');
 end
+
+% Amplitude stabilization
 validateattributes(opts.amplitude_ridge,{'numeric'}, ...
     {'scalar','real','finite','nonnegative'},mfilename,'opts.amplitude_ridge');
 validateattributes(opts.max_amplitude_ratio,{'numeric'}, ...
     {'scalar','real','positive'},mfilename,'opts.max_amplitude_ratio');
 validateattributes(opts.amplitude_error_budget,{'numeric'}, ...
     {'scalar','real','finite','>=',0,'<=',1},mfilename,'opts.amplitude_error_budget');
+
+% Bipolar readout and phase initialization
 validateattributes(opts.fit_bipolar,{'logical','numeric'}, ...
     {'scalar','real','finite'},mfilename,'opts.fit_bipolar');
 if opts.fit_bipolar
@@ -465,6 +481,8 @@ if opts.fit_bipolar
                 'opts.bipolar_mask must have one value per spatial voxel.');
         end
     end
+
+    % Water-rich mask calibration
     if opts.bipolar_calibrate
         validateattributes(opts.bipolar_calibration_echoes,{'numeric'}, ...
             {'scalar','real','finite','integer','>=',3,'<=',numte}, ...
@@ -485,12 +503,17 @@ if opts.fit_bipolar
         end
     end
 end
+
+% Chunk size and iteration limit
 if ~isempty(opts.gpu_chunk_bytes)
     validateattributes(opts.gpu_chunk_bytes,{'numeric'}, ...
         {'scalar','real','finite','positive'},mfilename,'opts.gpu_chunk_bytes');
 end
 validateattributes(max_iter,{'numeric'}, ...
     {'scalar','real','finite','integer','nonnegative'},mfilename,'max_iter');
+
+% ─── 5) Check echo times and initial maps ────────────────────────────────────
+
 if numel(t) ~= numte
     error('fit_IDEAL:EchoTimes','t must have one value per echo.');
 end
@@ -500,6 +523,7 @@ if isnumeric(t) && isreal(t) && all(isfinite(t(:))) && max(t(:)) > 0.5
         'Echo times exceed 0.5 seconds; check whether TE was supplied in milliseconds.');
 end
 
+% Expand scalar initial values to one value per voxel.
 if isscalar(f0) && numvox>1
     f0 = repmat(f0,[1 numvox]);
 end
@@ -515,6 +539,7 @@ validateattributes(f0,{'numeric'}, ...
 validateattributes(R2s,{'numeric'}, ...
     {'real','finite','nonnegative'},mfilename,'R2s');
 
+% Check the echo order required by each fitting mode.
 if opts.fit_r2star
     validateattributes(t,{'numeric'}, ...
         {'vector','real','finite','nonnegative'},mfilename,'t');
@@ -532,6 +557,8 @@ if opts.robust_fit || ~isempty(opts.initial_echoes)
     end
 end
 
+% ─── 6) Initialize outputs and correct bipolar phase ─────────────────────────
+
 bipolar = [];
 if nargout >= 9 && ~opts.fit_bipolar
     iField_corrected = s0;
@@ -539,7 +566,10 @@ end
 if progress_top_level
     idealProgress(opts,true,'Starting fit (%d voxels, %d echoes)',numvox,numte);
 end
+
+% The bipolar branch returns after selecting the final phase map.
 if opts.fit_bipolar
+    % Without calibration, run one fit with the supplied or automatic mask.
     choices = {[]};
     if opts.bipolar_calibrate
         idealProgress(opts,true,'Bipolar calibration: estimating readout phase');
@@ -552,6 +582,8 @@ if opts.fit_bipolar
     if numel(choices)>1
         rawFlat = reshape(gather(s0),[],numte);
     end
+
+    % Fit each valid calibration with its own phase mask.
     for k = 1:numel(choices)
         calibration = choices{k};
         if ~isempty(calibration)
@@ -576,6 +608,7 @@ if opts.fit_bipolar
             bipolar.calibration = calibration;
         end
 
+        % Compare all candidates over the same voxels and all echoes.
         if numel(choices)>1
             modelFlat = reshape(model,[],numte);
             sse = 0;
@@ -591,6 +624,8 @@ if opts.fit_bipolar
             end
         end
     end
+
+    % Keep the outputs from the winning candidate together.
     if numel(choices)>1
         if ~isfinite(bestSSE)
             error('fit_IDEAL:BipolarCalibrationSSE', ...
@@ -598,6 +633,7 @@ if opts.fit_bipolar
         end
         [water,fat,freq,iter,model,R2s_fit,bipolar,ill_conditioned] = winner{:};
     end
+
     % Remove the final estimated bipolar phase from the measured signal.
     if nargout >= 9
         phase = bipolar.phase_map(:);
@@ -623,6 +659,8 @@ if opts.fit_bipolar
     return
 end
 
+% ─── 7) Fit voxel chunks on the GPU ──────────────────────────────────────────
+
 if opts.use_gpu
     if exist('canUseGPU','file')~=2 || ~canUseGPU
         error('fit_IDEAL:GPUUnavailable', ...
@@ -636,6 +674,8 @@ if opts.use_gpu
     if ~any(strcmp(input_class,{'single','double'}))
         error('fit_IDEAL:GPUInputType','GPU fitting requires single or double input.');
     end
+
+    % Limit the initial chunk size using the available device memory.
     device = gpuDevice;
     chunk_bytes = min(16e6,floor(device.AvailableMemory/64));
     if ~isempty(opts.gpu_chunk_bytes)
@@ -647,12 +687,16 @@ if opts.use_gpu
     idealProgress(opts,true, ...
         '%s: GPU fitting %d voxels in chunks of up to %d', ...
         opts.progress_label,numvox,vox_per_chunk);
-    sflat = reshape(s0,[numvox numte]);
+
+    % Each row contains all echoes for one voxel.
+    sflat  = reshape(s0,[numvox numte]);
     f0flat = reshape(f0,[1 numvox]);
     r2flat = reshape(R2s,[1 numvox]);
-    chunk_opts = opts;
+
+    % The inner call already receives GPU arrays. Skip chunking there.
+    chunk_opts         = opts;
     chunk_opts.use_gpu = false;
-    iter = 0;
+    iter  = 0;
     first = 1;
     while first<=numvox
         last = min(first+vox_per_chunk-1,numvox);
@@ -673,6 +717,8 @@ if opts.use_gpu
             cfr = gather(cfr(:));
             cm = reshape(gather(cm),[nchunk numte]);
             cr2 = gather(cr2(:));
+
+            % Use the first chunk to determine the output types.
             if first==1
                 water = complex(zeros(spatial_size,class(cw)));
                 fat = complex(zeros(spatial_size,class(cf)));
@@ -700,6 +746,7 @@ if opts.use_gpu
             if ~memory_error || nchunk<=1
                 rethrow(ME)
             end
+            % Retry the same voxels with a smaller chunk.
             vox_per_chunk = max(1,floor(nchunk/2));
             warning('fit_IDEAL:GPUChunkRetry', ...
                 'Memory allocation failed; retrying with %d voxels per GPU chunk.', ...
@@ -712,6 +759,9 @@ if opts.use_gpu
     return
 end
 
+% ─── 8) Estimate an alternative initial field map ────────────────────────────
+
+% The full fit compares this estimate with F0 at each voxel using all echoes.
 early_freq = [];
 if ~isempty(opts.initial_echoes)
     early_count = opts.initial_echoes;
@@ -721,11 +771,11 @@ if ~isempty(opts.initial_echoes)
     early_signal = reshape(s0,[numvox numte]);
     early_signal = reshape(early_signal(:,1:early_count), ...
         [spatial_size early_count]);
-    early_opts = opts;
-    early_opts.use_gpu = false;
-    early_opts.robust_fit = false;
+    early_opts                = opts;
+    early_opts.use_gpu        = false;
+    early_opts.robust_fit     = false;
     early_opts.initial_echoes = [];
-    early_opts.fit_r2star = false;
+    early_opts.fit_r2star     = false;
     early_opts.progress_label = sprintf( ...
         '%s / early-echo seed',opts.progress_label);
     [~,~,early_freq] = fit_IDEAL(early_signal,t(1:early_count),f0,R2s,early_opts);
@@ -733,23 +783,33 @@ if ~isempty(opts.initial_echoes)
     early_freq = reshape(early_freq,[1 numvox]);
 end
 
-s0 = permute(s0, [length(matrix_size) 1:length(matrix_size)-1]);
-s0 = reshape(s0,[numte numvox]);
+% ─── 9) Arrange echoes and build the fat basis ───────────────────────────────
+
+% The solvers use one column per voxel and one row per echo.
+s0  = permute(s0, [length(matrix_size) 1:length(matrix_size)-1]);
+s0  = reshape(s0,[numte numvox]);
 R2s = reshape(R2s,[1 numvox]);
-f0 = reshape(f0,[1 numvox]);
-t = reshape(t,[numte 1]);
+f0  = reshape(f0,[1 numvox]);
+t   = reshape(t,[numte 1]);
+
 on_gpu = isa(s0,'gpuArray');
 if on_gpu
     R2s = gpuArray(R2s);
     f0 = gpuArray(f0);
     t = gpuArray(t);
 end
+
+% Combine the weighted fat peaks at each echo time.
 echo_t = t;
 fat_basis = fat_amplitudes(1)*exp(1i*2*pi*f_fat(1)*echo_t);
 for peak = 2:numel(f_fat)
     fat_basis = fat_basis + fat_amplitudes(peak)* ...
         exp(1i*2*pi*f_fat(peak)*echo_t);
 end
+
+% ─── 10) Fit water, fat and the field map ────────────────────────────────────
+
+% Both solvers return the model in the original signal dimensions.
 if opts.fit_r2star
     [water,fat,freq,iter,model,R2s_fit,ill_conditioned] = fitR2Star( ...
         s0,echo_t,fat_basis,f0,early_freq,R2s,max_iter,matrix_size,opts);
@@ -757,6 +817,7 @@ else
     [water,fat,freq,iter,model,R2s_fit,ill_conditioned] = fitFixedR2( ...
         s0,echo_t,fat_basis,f0,early_freq,R2s,max_iter,matrix_size,opts);
 end
+
 if progress_top_level
     idealProgress(opts,true,'IDEAL fit complete (%d iterations)',iter);
 end

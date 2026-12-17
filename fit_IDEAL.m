@@ -1,31 +1,46 @@
 function [water, fat, freq, iter, model, R2s_fit, bipolar, ill_conditioned, iField_corrected]= fit_IDEAL(s0,t,f0,R2s,opts)
 %FIT_IDEAL Separate water and fat in complex multi-echo GRE data.
 %
-%   [W,F,FREQ,ITER,MODEL,R2S_FIT,BIPOLAR] = ...
+%   [W,F,FREQ,ITER,MODEL,R2S_FIT,BIPOLAR,ILL_CONDITIONED,IFIELD_CORRECTED] = ...
 %       FIT_IDEAL(S,TE,F0,R2S0,OPTS)
-%   is the all-options form. Echoes occupy the last dimension of S. TE is
-%   in seconds, F0 is the initial field map in Hz, and R2S0 is the initial
-%   R2* map in 1/s; F0 and R2S0 may each be scalar or spatial maps.
 %
-%   CALL FORMS
-%     FIT_IDEAL(S,TE,F0,R2S0,OPTS)
-%       Requires OPTS.CF (Hz) and OPTS.peaksPpm; OPTS.max_iter defaults to 30.
-%     FIT_IDEAL(S,TE,CF,F0,R2S0,OPTS)
-%       Requires OPTS.peaksPpm; OPTS.max_iter defaults to 30.
-%     FIT_IDEAL(S,TE,FATPPM,CF,F0,R2S0,MAX_ITER,OPTS)
-%       Positional ppm form; OPTS may be omitted.
-%     FIT_IDEAL(S,TE,FATHZ,F0,R2S0,MAX_ITER,OPTS)
-%       Original form with fat offsets directly in Hz.
+%   Estimates complex water and fat amplitudes and the field map using
+%   iterative least-squares fitting (IDEAL). Optional features include R2* fitting (R2*-IDEAL),
+%   GPU acceleration and correction of the bipolar readout phase.
 %
-%   FAT SPECTRUM
-%     FATPPM and FATHZ contain one signed water-relative offset per peak.
-%     Ppm offsets are converted to Hz as FATPPM*CF*1e-6. The fat basis is
-%     sum_k A(k)*exp(1i*2*pi*FATHZ(k)*TE). OPTS.fat_amplitudes supplies A;
-%     it may be complex and must have one value per peak. If omitted, peaks
-%     have equal weights summing to 1. Supplied weights are used as given;
-%     normalize them to sum to 1 if F should equal total fat at TE = 0.
+%   INPUTS
+%     S        Complex multi-echo signal, with echoes along the last
+%              dimension. At least three echoes are required.
+%     TE       Echo times in seconds.
+%     F0       Initial field map in Hz. Scalar, spatial map or [] for zero.
+%     R2S0     Initial nonnegative R2* map in 1/s. Scalar, spatial map
+%              or [] for zero. Held fixed when fit_r2star=false.
+%     OPTS     Scalar structure containing the options described below.
+%              OPTS.CF and OPTS.peaksPpm are required to initiate the proper chemical spectrum model.
 %
-%   FIT OPTIONS (OPTS)
+%   OUTPUTS
+%     W, F     Complex water and fat amplitudes extrapolated to TE = 0.
+%     FREQ     Estimated field map in Hz.
+%     ITER     Number of IDEAL iterations. GPU and slice-wise fitting
+%              report the maximum over the corresponding component fits.
+%              Excludes the total number of calibration and search trials.
+%     MODEL    Complex fitted signal, with the same dimensions as S.
+%              Includes the fitted bipolar phase when enabled.
+%     R2S_FIT  Estimated R2* map in 1/s, or the supplied R2S0 when fixed.
+%     BIPOLAR  Structure containing the fitted phase map in radians,
+%              phase coefficients and fitting diagnostics. Empty when
+%              fit_bipolar=false.
+%     ILL_CONDITIONED
+%              Logical spatial map identifying voxels where the final
+%              regularized water/fat normal matrix has a nonpositive
+%              determinant. This flag does not indicate convergence,
+%              water/fat swaps or general fitting accuracy.
+%     IFIELD_CORRECTED
+%              Measured complex signal with the fitted alternating
+%              bipolar phase removed from each echo. Preserves the
+%              dimensions and magnitude of S. Equals S when bipolar
+%              correction is disabled. Computed only when requested to save memory.
+
 %     fit_r2star           Fit nonnegative R2* from R2S0 (default false).
 %                          If false, R2S_FIT equals the supplied R2S0.
 %     robust_fit           Check frequency steps against signal error;

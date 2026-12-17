@@ -40,83 +40,213 @@ function [water, fat, freq, iter, model, R2s_fit, bipolar, ill_conditioned, iFie
 %              bipolar phase removed from each echo. Preserves the
 %              dimensions and magnitude of S. Equals S when bipolar
 %              correction is disabled. Computed only when requested to save memory.
-
-%     fit_r2star           Fit nonnegative R2* from R2S0 (default false).
-%                          If false, R2S_FIT equals the supplied R2S0.
-%     robust_fit           Check frequency steps against signal error;
-%                          also stabilizes water/fat fitting with R2*.
-%                          Default false.
-%     initial_echoes       Use this many early echoes for a frequency seed.
-%                          Requires robust_fit=true and 3 <= value < Necho.
-%                          The lower full-echo-error seed is retained.
-%     max_r2star           Optional R2* ceiling in 1/s (default: none).
-%     amplitude_ridge      Relative robust R2* ridge (default 1e-4).
-%     max_amplitude_ratio  Large-amplitude trigger (default 5 times the
-%                          largest measured echo magnitude).
-%     amplitude_error_budget  Maximum extra normalized signal SSE for a
-%                          minimum-amplitude refit (default 0.05).
 %
-%   GPU OPTIONS
-%     use_gpu              Fit voxel chunks on a GPU (default false).
-%                          Returned arrays are on the CPU.
-%     gpu_chunk_bytes      Input bytes per chunk (default: smaller of
-%                          16e6 and 1/64 of available GPU memory).
+%   FAT SPECTRUM (OPTS)
+%     CF                   Scanner center frequency in Hz (required).
+%     peaksPpm             Signed fat peak offsets relative to water
+%                          in ppm (required). Use -3.5 for a conventional
+%                          single-peak fat model.
+%     fat_amplitudes       Real or complex amplitude for each fat peak.
+%                          Required for multiple peaks. A single peak
+%                          defaults to unit amplitude. At least one
+%                          amplitude must be nonzero.
 %
-%   PROGRESS OPTIONS
-%     show_progress        Print the current stage and fit iteration to the
-%                          MATLAB Command Window (default true). Set false
-%                          for silent fitting.
-%     progress_interval    Minimum seconds between routine iteration or
-%                          GPU-chunk updates (default 2). Stage changes
-%                          are always printed when show_progress is true.
+%     Frequency offsets are converted to Hz as peaksPpm*CF*1e-6.
+%     The fat basis is sum_k A(k)*exp(1i*2*pi*FATHZ(k)*TE).
+%     Supplied amplitudes are used without normalization. Normalize
+%     them to sum to 1 if F should represent total fat at TE = 0.
+%   
+%   FIT OPTIONS (OPTS)
+%     max_iter             Maximum IDEAL iterations (default 30).
+%     fit_r2star           Fit nonnegative R2* (default false).
+%                          When enabled, frequency and R2* updates are
+%                          checked against signal error even when
+%                          robust_fit=false.
+%     robust_fit           Enable signal-error-checked frequency updates
+%                          and additional amplitude stabilization during
+%                          R2* fitting (default false).
+%     initial_echoes       Number of early echoes used to estimate an
+%                          alternative field seed (default []).
+%                          Requires robust_fit=true and a value from
+%                          3 through Necho-1. The seed with the lower
+%                          full-echo signal error is retained per voxel.
+%     max_r2star           Optional upper limit on fitted R2* in 1/s
+%                          (default [], no upper limit).
+%     amplitude_ridge      Relative ridge regularization for robust
+%                          R2* fitting (default 1e-4).
+%     max_amplitude_ratio  Amplitude stabilization threshold for
+%                          (abs(W)+abs(F))/max(abs(S)) across echoes
+%                          at each voxel (default 5). Set to Inf to
+%                          disable the additional amplitude refit.
+%     amplitude_error_budget
+%                          Maximum permitted increase in signal SSE
+%                          normalized by measured signal energy during
+%                          amplitude stabilization (default 0.05).
 %
-%   BIPOLAR READOUT OPTIONS
-%     fit_bipolar          Fit alternating odd/even readout phase (default
-%                          false). The first echo has positive phase:
-%                          exp(1i*(-1)^(echo-1)*(slope*x+intercept)).
-%                          x is the readout index centered in the image.
-%     bipolar_readout_dim  Array dimension along readout (default 1).
-%     bipolar_mask         Spatial ROI for phase estimation only; water
-%                          and fat maps are still returned everywhere.
-%     bipolar_phase0       Initial [slope,intercept] in radians. Empty
-%                          uses echo-triplet and signal-profile searches.
+%   GPU OPTIONS (OPTS)
+%     use_gpu              Perform voxel fitting in GPU chunks
+%                          (default false). Requires Parallel Computing
+%                          Toolbox and a supported GPU.
+%     gpu_chunk_bytes      Maximum input bytes per GPU chunk. Defaults
+%                          to the smaller of 16e6 bytes and 1/64 of
+%                          available GPU memory.
+%
+%   PROGRESS OPTIONS (OPTS)
+%     show_progress        Print fitting progress in the MATLAB Command
+%                          Window (default true).
+%     progress_interval    Minimum time in seconds between routine
+%                          iteration or GPU-chunk updates (default 2).
+%                          Stage changes are always printed when
+%                          show_progress=true.
+%
+%   BIPOLAR READOUT OPTIONS (OPTS)
+%     fit_bipolar          Estimate alternating odd/even readout phase
+%                          (default false).
+%     bipolar_readout_dim  Readout dimension of S (default 1).
+%     bipolar_mask         Spatial mask used for phase estimation.
+%                          Supply a logical or real finite numeric array
+%                          with one value per spatial voxel, excluding
+%                          the echo dimension. Nonzero values select
+%                          voxels. Empty enables automatic selection.
+%                          With bipolar_calibrate=true, the mask limits
+%                          the region used for automatic calibration.
+%                          With bipolar_calibrate=false, the supplied
+%                          mask is used directly for phase estimation.
+%                          Water and fat are fitted at all voxels.
+%     bipolar_phase0       Initial [slope,intercept] in rad/voxel and
+%                          radians, respectively. Empty enables
+%                          automatic phase initialization.
 %     bipolar_echo_index   Center echo for the triplet seed (default 2).
-%     bipolar_max_slope    Slope limit in rad/voxel (default 0.1).
+%     bipolar_max_slope    Phase slope limit in rad/voxel (default 0.1).
 %     bipolar_outer_iterations
-%                          Signal-error-checked phase updates (default 1).
+%                          Maximum number of signal-error-checked phase
+%                          update iterations (default 1).
 %     bipolar_init_voxels  Profile-search sample size (default 512).
-%     bipolar_per_slice    Allow slice-specific phase intercepts in 3D
-%                          data (default false). Requires [Nx Ny Nz Necho]
+%     bipolar_per_slice    Estimate slice-specific phase intercepts
+%                          (default false). Requires [Nx Ny Nz Necho]
 %                          data and readout dimension 1 or 2.
 %     bipolar_shared_slope
-%                          Share one readout slope across all slices when
-%                          bipolar_per_slice=true (default true). Set
-%                          false for independent slice slopes.
+%                          Share one readout slope across slices when
+%                          bipolar_per_slice=true (default true).
+%                          Set false for independent slice slopes.
 %
-%   AUTOMATIC BIPOLAR CALIBRATION
-%     bipolar_calibrate    Build a water-rich phase ROI from S (default
-%                          false). A rough triplet correction precedes
-%                          two early-echo IDEAL fits with R2* fixed at
-%                          R2S0; the final fit uses the original S.
+%     For echo n, the bipolar signal contribution is
+%
+%         exp(1i*(-1)^(n-1)*(slope*x + intercept))
+%
+%     where x is the readout index centered in the image.
+%     The first echo has positive phase polarity.
+%
+%     Without calibration or a supplied mask, automatic phase estimation
+%     uses voxels whose maximum echo magnitude exceeds 5% of the smaller
+%     of the peak magnitude and 15 times the 90th percentile of finite,
+%     positive voxel magnitudes.
+%
+%     The bipolar model corrects alternating phase errors only.
+%     Opposite chemical-shift displacements of fat along the readout
+%     direction in odd and even echoes are not modeled.
+%
+%   AUTOMATIC BIPOLAR CALIBRATION (OPTS)
+%     bipolar_calibrate    Estimate a water-rich phase ROI from S
+%                          (default false). Calibration uses two
+%                          early-echo IDEAL passes with R2* fixed at R2S0.
 %     bipolar_calibration_echoes
-%                          First echoes used (default up to 5).
+%                          Number of early echoes used for calibration
+%                          (default min(5,Necho)).
 %     bipolar_calibration_iterations
-%                          Iterations per early fit (default 30).
+%                          Maximum iterations per calibration fit
+%                          (default 30).
 %     bipolar_calibration_preliminary_threshold
-%                          First-pass water fraction cutoff (default 0.85).
+%                          Preliminary water fraction cutoff (default 0.85).
 %     bipolar_calibration_water_threshold
 %                          Final water fraction cutoff (default 0.90).
-%     Water fraction here is abs(W)/(abs(W)+abs(F)). The calibration mask
-%     is returned as BIPOLAR.calibration.mask.
 %
-%   OUTPUTS
-%     W, F and MODEL are complex; FREQ is in Hz and R2S_FIT in 1/s.
-%     BIPOLAR is empty if fit_bipolar=false. Otherwise it includes the
-%     phase map (radians) and fitted coefficients. With a shared 3D slope,
+%     Calibration water fraction is abs(W)/(abs(W)+abs(F)).
+%     The selected mask is returned in BIPOLAR.calibration.mask.
+%
+%     With automatic calibrated shared-slope fitting, 33 intercepts
+%     are sampled over [-pi/2,pi/2]. Zero and up to four distinct
+%     nonzero candidates are retained. Valid candidates undergo full
+%     fitting, and the solution with the lowest signal SSE over a
+%     common evaluation mask is selected.
+%
+%     When reliable calibration slices are available, the final shared
+%     slope is held fixed while alternative slice intercepts are tested.
+%     An alternative intercept is accepted only when it reduces the
+%     full-slice signal SSE by more than 1%.
+%
+%     BIPOLAR.phase_map contains the final spatial phase in radians.
+%     For per-slice fitting with a shared slope,
 %     BIPOLAR.shared_slope_rad_per_voxel is scalar and
 %     BIPOLAR.intercept_rad contains one value per slice.
 %
-%   See README.md alongside this file for a complete options example.
+%   BIPOLAR FITTING TROUBLESHOOTING
+%     If bipolar calibration fails or produces an implausible phase
+%     estimate, check the phase-estimation mask, signal quality and
+%     spatial coverage along the readout direction.
+%
+%     Automatic calibration may fail when too few water-rich voxels
+%     are identified, particularly in low-SNR or predominantly fatty
+%     regions. Insufficient readout coverage can also make the phase
+%     slope unreliable.
+%
+%     To bypass automatic water classification, supply a manually
+%     selected mask and disable automatic calibration:
+%
+%         opts.fit_bipolar       = true;
+%         opts.bipolar_calibrate = false;
+%         opts.bipolar_mask      = logical(mask);
+%
+%     MASK SELECTION GUIDELINES
+%       - Match the spatial dimensions of S, excluding the echo
+%         dimension. I.e., for [Nx Ny Nz Necho] data, use [Nx Ny Nz].
+%       - Select high-SNR voxels with reliable signal across echoes.
+%         Prefer water-dominant tissue where available.
+%       - Exclude background, signal voids, severe artifacts and
+%         regions with unreliable phase.
+%       - Include neighboring voxels along the readout direction.
+%       - Distribute selected voxels over a broad readout range,
+%         preferably on both sides of the image center. Avoid narrow
+%         masks confined to a small range of readout positions.
+%
+%     PER-SLICE RELIABILITY REQUIREMENTS
+%       For a slice of size Nx-by-Ny with Nro readout positions,
+%       a reliable slice must contain at least:
+%
+%         max(16,ceil(0.02*Nx*Ny)) selected voxels,
+%         max(8,ceil(0.20*Nro)) distinct readout positions, and
+%         ceil(0.25*Nro) voxels of readout span.
+%
+%       Readout span is the distance between the first and last
+%       selected readout positions, inclusive. These are minimum
+%       geometric requirements; adequate signal quality is also needed.
+%
+%       For example, a 256-by-256 slice requires at least 1311
+%       selected voxels occupying at least 52 distinct readout
+%       positions and spanning at least 64 readout voxels.
+%
+%       Slices with insufficient reliable voxels may borrow phase
+%       estimates from neighboring slices or use a volume-wide fit.
+%
+%     DIAGNOSTICS
+%       Inspect BIPOLAR.phase_map and BIPOLAR.mask_voxels.
+%       For per-slice fitting, inspect BIPOLAR.borrowed_slices.
+%       With automatic calibration, also inspect
+%       BIPOLAR.calibration.mask and
+%       BIPOLAR.calibration.refined_borrowed_slices.
+%
+%       If a reliable initial phase estimate is available, supply
+%       opts.bipolar_phase0 = [slope,intercept], with slope in
+%       rad/voxel and intercept in radians at the readout center.
+%
+%       Persistent fitting errors may also indicate incorrect echo
+%       times, fat spectrum, initial field map or readout dimension,
+%       or phase errors beyond the linear bipolar model.
+%
+%   NOTES
+%       Missing or empty optional fields take their default values.
+%
+%   See README.md for usage examples and additional algorithm details.
 if nargin ~= 5
     error('fit_IDEAL:CallForm', ...
         'Use fit_IDEAL(S,TE,F0,R2S0,OPTS).');

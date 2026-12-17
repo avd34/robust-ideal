@@ -1,4 +1,4 @@
-function [water, fat, freq, iter, model, R2s_fit, bipolar, ill_conditioned]= fit_IDEAL(s0,t,f0,R2s,opts)
+function [water, fat, freq, iter, model, R2s_fit, bipolar, ill_conditioned, iField_corrected]= fit_IDEAL(s0,t,f0,R2s,opts)
 %FIT_IDEAL Separate water and fat in complex multi-echo GRE data.
 %
 %   [W,F,FREQ,ITER,MODEL,R2S_FIT,BIPOLAR] = ...
@@ -342,6 +342,9 @@ if opts.robust_fit || ~isempty(opts.initial_echoes)
 end
 
 bipolar = [];
+if nargout >= 9 && ~opts.fit_bipolar
+    iField_corrected = s0;
+end
 if progress_top_level
     idealProgress(opts,true,'Starting fit (%d voxels, %d echoes)',numvox,numte);
 end
@@ -403,6 +406,25 @@ if opts.fit_bipolar
                 'No calibration candidate produced a finite common-mask SSE.');
         end
         [water,fat,freq,iter,model,R2s_fit,bipolar,ill_conditioned] = winner{:};
+    end
+    % Remove the final estimated bipolar phase from the measured signal.
+    if nargout >= 9
+        phase = bipolar.phase_map(:);
+        factor = cast(exp(-1i*phase),'like',s0);
+
+        iField_corrected = reshape(s0,[numvox numte]);
+
+        for echo = 1:numte
+            if mod(echo,2)==1
+                iField_corrected(:,echo) = ...
+                    iField_corrected(:,echo).*factor;
+            else
+                iField_corrected(:,echo) = ...
+                    iField_corrected(:,echo).*conj(factor);
+            end
+        end
+
+        iField_corrected = reshape(iField_corrected,matrix_size);
     end
     if progress_top_level
         idealProgress(opts,true,'Bipolar fit complete');

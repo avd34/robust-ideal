@@ -710,36 +710,40 @@ if opts.use_gpu
             chunk_s0 = gpuArray(reshape(sflat(first:last,:),[nchunk 1 numte]));
             chunk_f0 = gpuArray(f0flat(first:last));
             chunk_r2 = gpuArray(r2flat(first:last));
-            [cw,cf,cfr,ci,cm,cr2,~,ci_bad] = fit_IDEAL(chunk_s0,t,chunk_f0,chunk_r2,chunk_opts);
+            [chunk_water, chunk_fat, chunk_freq, chunk_iter, ...
+                chunk_model, chunk_R2s, ~, chunk_ill_conditioned] = ...
+                fit_IDEAL(chunk_s0,t,chunk_f0,chunk_r2,chunk_opts);
 
-            cw = gather(cw(:));
-            cf = gather(cf(:));
-            cfr = gather(cfr(:));
-            cm = reshape(gather(cm),[nchunk numte]);
-            cr2 = gather(cr2(:));
+            chunk_water = gather(chunk_water(:));
+            chunk_fat = gather(chunk_fat(:));
+            chunk_freq = gather(chunk_freq(:));
+            chunk_model = reshape(gather(chunk_model),[nchunk numte]);
+            chunk_R2s = gather(chunk_R2s(:));
 
             % Use the first chunk to determine the output types.
             if first==1
-                water = complex(zeros(spatial_size,class(cw)));
-                fat = complex(zeros(spatial_size,class(cf)));
-                freq = zeros(spatial_size,class(cfr));
-                model = complex(zeros(matrix_size,class(cm)));
-                R2s_fit = zeros(spatial_size,class(cr2));
+                water = complex(zeros(spatial_size,class(chunk_water)));
+                fat = complex(zeros(spatial_size,class(chunk_fat)));
+                freq = zeros(spatial_size,class(chunk_freq));
+                model = complex(zeros(matrix_size,class(chunk_model)));
+                R2s_fit = zeros(spatial_size,class(chunk_R2s));
                 ill_conditioned = false(spatial_size);
             end
-            water(first:last) = cw;
-            fat(first:last) = cf;
-            freq(first:last) = cfr;
-            R2s_fit(first:last) = cr2;
-            ill_conditioned(first:last) = gather(ci_bad(:));
+            water(first:last) = chunk_water;
+            fat(first:last) = chunk_fat;
+            freq(first:last) = chunk_freq;
+            R2s_fit(first:last) = chunk_R2s;
+            ill_conditioned(first:last) = gather(chunk_ill_conditioned(:));
             for echo=1:numte
-                model((echo-1)*numvox+(first:last)) = cm(:,echo);
+                model((echo-1)*numvox+(first:last)) = chunk_model(:,echo);
             end
-            iter = max(iter,ci);
-            clear chunk_s0 chunk_f0 chunk_r2 cw cf cfr cm cr2 ci_bad
+            iter = max(iter,chunk_iter);
+            clear chunk_s0 chunk_f0 chunk_r2 chunk_water chunk_fat
+            clear chunk_freq chunk_model chunk_R2s chunk_ill_conditioned
             first = last+1;
         catch ME
-            clear chunk_s0 chunk_f0 chunk_r2 cw cf cfr cm cr2 ci_bad
+            clear chunk_s0 chunk_f0 chunk_r2 chunk_water chunk_fat
+            clear chunk_freq chunk_model chunk_R2s chunk_ill_conditioned
             memory_error = contains(lower(ME.message),'out of memory') || ...
                 contains(lower(ME.message),'insufficient memory') || ...
                 contains(upper(ME.identifier),'OOM');
@@ -762,7 +766,7 @@ end
 % ─── 8) Estimate an alternative initial field map ────────────────────────────
 
 % The full fit compares this estimate with F0 at each voxel using all echoes.
-early_freq = [];
+initial_freq_early = [];
 if ~isempty(opts.initial_echoes)
     early_count = opts.initial_echoes;
     idealProgress(opts,true, ...
@@ -778,9 +782,9 @@ if ~isempty(opts.initial_echoes)
     early_opts.fit_r2star     = false;
     early_opts.progress_label = sprintf( ...
         '%s / early-echo seed',opts.progress_label);
-    [~,~,early_freq] = fit_IDEAL(early_signal,t(1:early_count),f0,R2s,early_opts);
+    [~,~,initial_freq_early] = fit_IDEAL(early_signal,t(1:early_count),f0,R2s,early_opts);
 
-    early_freq = reshape(early_freq,[1 numvox]);
+    initial_freq_early = reshape(initial_freq_early,[1 numvox]);
 end
 
 % ─── 9) Arrange echoes and build the fat basis ───────────────────────────────
@@ -812,10 +816,10 @@ end
 % Both solvers return the model in the original signal dimensions.
 if opts.fit_r2star
     [water,fat,freq,iter,model,R2s_fit,ill_conditioned] = fitR2Star( ...
-        s0,echo_t,fat_basis,f0,early_freq,R2s,max_iter,matrix_size,opts);
+        s0,echo_t,fat_basis,f0,initial_freq_early,R2s,max_iter,matrix_size,opts);
 else
     [water,fat,freq,iter,model,R2s_fit,ill_conditioned] = fitFixedR2( ...
-        s0,echo_t,fat_basis,f0,early_freq,R2s,max_iter,matrix_size,opts);
+        s0,echo_t,fat_basis,f0,initial_freq_early,R2s,max_iter,matrix_size,opts);
 end
 
 if progress_top_level
@@ -823,18 +827,20 @@ if progress_top_level
 end
 
 
+% ─── Water and fat separation ────────────────────────────────────────────────
+
 function [water,fat,freq,iter,model,R2s_fit,ill_conditioned] = fitFixedR2( ...
-    signal,te,fat_basis,freq0,early_freq,r2,max_iter,matrix_size,opts)
+    signal,te,fat_basis,freq0,initial_freq_early,r2,max_iter,matrix_size,opts)
 % Variable-projection frequency fit with optional signal-error backtracking.
 numvox = size(signal,2);
 freq_row = freq0;
 [p,pc,w,f,model_echo,residual,sse,g11,g12,g22,detG,bad_det] = ...
     r2LinearFit(signal,te,fat_basis,freq_row,r2);
-if ~isempty(early_freq)
+if ~isempty(initial_freq_early)
     [~,~,~,~,~,~,early_sse] = r2LinearFit( ...
-        signal,te,fat_basis,early_freq,r2);
+        signal,te,fat_basis,initial_freq_early,r2);
     use_early = isfinite(early_sse) & early_sse < sse;
-    freq_row(use_early) = early_freq(use_early);
+    freq_row(use_early) = initial_freq_early(use_early);
     [p,pc,w,f,model_echo,residual,sse,g11,g12,g22,detG,bad_det] = ...
         r2LinearFit(signal,te,fat_basis,freq_row,r2);
 end
@@ -885,13 +891,15 @@ for k = 1:max_iter
     live = reshape(find(moved),1,[]);
     iter = k;
     if isempty(live), break, end
-    [p,pc,wa,fa,ma,residual,ea,g11,g12,g22,detG,ba] = ...
+    % Update only the active voxels. The others retain their last solution.
+    [p,pc,active_water,active_fat,active_model,residual,active_sse, ...
+        g11,g12,g22,detG,active_bad_det] = ...
         r2LinearFit(signal(:,live),te,fat_basis,freq_row(live),r2(live));
-    w(live) = wa;
-    f(live) = fa;
-    model_echo(:,live) = ma;
-    sse(live) = ea;
-    bad_det(live) = ba;
+    w(live) = active_water;
+    f(live) = active_fat;
+    model_echo(:,live) = active_model;
+    sse(live) = active_sse;
+    bad_det(live) = active_bad_det;
     if opts.robust_fit
         freq_step_rms = sqrt(sum((freq_row-old_freq).^2,2)/numvox);
         converged = freq_step_rms < 0.01;
@@ -911,9 +919,8 @@ fat = reshape(f,spatial_size);
 model = reshape(model_echo.',matrix_size);
 ill_conditioned = reshape(logical(bad_det),spatial_size);
 
-
 function [water,fat,freq,iter,model,R2s_fit,ill_conditioned] = fitR2Star( ...
-    signal,te,fat_basis,freq0,early_freq,r20,max_iter,matrix_size,opts)
+    signal,te,fat_basis,freq0,initial_freq_early,r20,max_iter,matrix_size,opts)
 % Variable projection: solve complex water/fat amplitudes at each trial
 % frequency and R2*, then update the shared complex exponent.
 numvox = size(signal,2);
@@ -932,11 +939,11 @@ else
 end
 [p,pc,w,f,model_echo,residual,sse,g11,g12,g22,detG,bad_det] = ...
     r2LinearFit(signal,te,fat_basis,freq_row,r2_row,ridge_ratio);
-if ~isempty(early_freq)
+if ~isempty(initial_freq_early)
     [~,~,~,~,~,~,early_sse] = r2LinearFit( ...
-        signal,te,fat_basis,early_freq,r2_row,ridge_ratio);
+        signal,te,fat_basis,initial_freq_early,r2_row,ridge_ratio);
     use_early = isfinite(early_sse) & early_sse < sse;
-    freq_row(use_early) = early_freq(use_early);
+    freq_row(use_early) = initial_freq_early(use_early);
     [p,pc,w,f,model_echo,residual,sse,g11,g12,g22,detG,bad_det] = ...
         r2LinearFit(signal,te,fat_basis,freq_row,r2_row,ridge_ratio);
 end
@@ -984,13 +991,15 @@ for k = 1:max_iter
     live = reshape(find(moved),1,[]);
     iter = k;
     if isempty(live), break, end
-    [p,pc,wa,fa,ma,residual,ea,g11,g12,g22,detG,ba] = ...
+    % Carry the determinant flags with the amplitudes for the active voxels.
+    [p,pc,active_water,active_fat,active_model,residual,active_sse, ...
+        g11,g12,g22,detG,active_bad_det] = ...
         r2LinearFit(signal(:,live),te,fat_basis,freq_row(live),r2_row(live),ridge_ratio);
-    w(live) = wa;
-    f(live) = fa;
-    model_echo(:,live) = ma;
-    sse(live) = ea;
-    bad_det(live) = ba;
+    w(live) = active_water;
+    f(live) = active_fat;
+    model_echo(:,live) = active_model;
+    sse(live) = active_sse;
+    bad_det(live) = active_bad_det;
     if opts.robust_fit
         all_p(:,live) = p;
         all_pc(:,live) = pc;
@@ -1014,8 +1023,11 @@ model = reshape(model_echo.',matrix_size);
 ill_conditioned = reshape(logical(bad_det),spatial_size);
 
 
+% ─── Linear amplitude fitting ────────────────────────────────────────────────
+
 function [p,pc,w,f,model,residual,sse,g11,g12,g22,detG,bad_det] = ...
     r2LinearFit(signal,te,fat_basis,freq,r2,regularizer)
+% Solve the two complex amplitudes at the current field and R2* estimates.
 p = exp(te.*(1i*2*pi*freq-r2));
 pc = p.*fat_basis;
 g11 = sum(abs(p).^2,1);
@@ -1047,12 +1059,11 @@ model = p.*w+pc.*f;
 residual = signal-model;
 sse = sum(abs(residual).^2,1);
 
-
 function [w,f,model,bad_det] = stabilizeR2Amplitudes( ...
     signal,p,pc,w,f,sse,bad_det,opts)
 % For unusually large TE=0 maps, shrink the water/fat amplitudes toward
 % the requested ratio while limiting the measured-echo SSE increase.
-% The R2* estimate itself remains unrestricted.
+% This step leaves the fitted R2* values unchanged.
 signal_max = max(abs(signal),[],1);
 ratio = (abs(w)+abs(f))./max(signal_max,eps);
 hot = ratio > opts.max_amplitude_ratio;
@@ -1113,9 +1124,9 @@ f(keep) = trial_f(use_trial);
 bad_det(keep) = trial_bad(use_trial);
 model(:,keep) = p(:,use_trial).*w(keep)+pc(:,use_trial).*f(keep);
 
-
 function [w,f,model,sse,bad_det] = ridgeSolve( ...
     signal,p,pc,g11,g12,g22,b1,b2,scale,ridge_ratio)
+% Try one ridge strength and measure its effect on the echo residuals.
 ridge = ridge_ratio.*scale;
 h11 = g11+ridge;
 h22 = g22+ridge;
@@ -1128,7 +1139,10 @@ model = p.*w+pc.*f;
 sse = sum(abs(signal-model).^2,1);
 
 
+% ─── Bipolar calibration ─────────────────────────────────────────────────────
+
 function [choices,common] = bipolarCalibrateMask(raw,te,f_fat,f0,r20,opts,matrix_size)
+% Build a water-rich mask for each viable intercept. Keep one common mask for scoring.
 % A direct water/fat fit to raw bipolar echoes mistakes the alternating
 % phase for fat. Use local spatial differences of the echo-triplet phase
 % for a rough slope; these largely cancel the constant phase of fat.
@@ -1424,8 +1438,8 @@ if isempty(choices)
         'No intercept candidate passed both calibration water thresholds.');
 end
 
-
 function corrected = bipolarCalibrationCorrect(flat,spatial_size,numte,index,coeff)
+% Remove the alternating phase using one ramp for the volume or one per slice.
 numvox = prod(spatial_size);
 readout = double(index)-(max(index)+1)/2;
 if size(coeff,1)==1
@@ -1449,9 +1463,9 @@ for echo = 1:numte
 end
 corrected = reshape(corrected,[spatial_size numte]);
 
-
 function ranked = bipolarCalibrationIntercept( ...
     flat,te,f_fat,f0,r20,index,mask,slope,numte,max_iter,opts,nGrid)
+% Rank intercepts on sampled voxels. The nine-point search returns only its winner.
 % The fixed-field linear profile can choose a fat-biased intercept.
 % A sampled nonlinear IDEAL fit accounts for field adjustment instead.
 all_index = find(mask);
@@ -1491,7 +1505,6 @@ end
 ranked(ranked==pi/2) = -pi/2;
 ranked = unique(ranked,'stable');
 
-
 function [slope,pairs] = bipolarLocalSlope( ...
     signal,te,f0,mask,spatial_size,opts,lag)
 % Adjacent readout differences cancel tissue-dependent constant phase.
@@ -1529,6 +1542,225 @@ end
 slope = min(max(median(delta),-opts.bipolar_max_slope), ...
     opts.bipolar_max_slope);
 
+function intercept = bipolarChooseIntercept(flat,te,f0,r2,index,mask,coeff,numte,opts)
+% Resolve the two triplet branches modulo pi using short fixed-R2* fits.
+pool = find(mask);
+sample_count = min(256,numel(pool));
+sample = pool(round(linspace(1,numel(pool),sample_count)));
+x = double(index(sample))-(max(index)+1)/2;
+sampled_signal = double(flat(sample,1:numte));
+energy = max(sum(abs(sampled_signal).^2,2),eps);
+opts.use_gpu = false;
+opts.show_progress = false;
+opts.max_iter = min(opts.max_iter,6);
+intercept = coeff(2);
+best_score = inf;
+for candidate = [coeff(2), coeff(2)+pi/2]
+    corrected_signal = sampled_signal.*exp(-1i*(coeff(1)*x+candidate)*((-1).^(0:numte-1)));
+    [~,~,~,~,model] = fit_IDEAL(reshape(corrected_signal,[sample_count 1 numte]), ...
+        te(1:numte),f0(sample),r2(sample),opts);
+    score = mean(sum(abs(corrected_signal-reshape(model,sample_count,numte)).^2,2)./energy);
+    if isfinite(score) && score < best_score
+        best_score = score;
+        intercept = candidate;
+    end
+end
+intercept = angle(exp(2i*intercept))/2;
+
+
+% ─── Bipolar fitting ─────────────────────────────────────────────────────────
+
+function [water,fat,freq,iter,model,R2s_fit,info,ill_conditioned] = fitBipolar( ...
+    raw,te,f_fat,f0,r20,max_iter,opts,matrix_size)
+% A single spatial ramp is shared by all voxels. Estimate it before the
+% GPU wrapper divides voxels into chunks, then alternate with IDEAL fits.
+raw = gather(raw);
+f0 = gather(f0);
+r20 = gather(r20);
+spatial_size = idealSpatialSize(matrix_size);
+numte = matrix_size(end);
+numvox = prod(spatial_size);
+dim = opts.bipolar_readout_dim;
+readout_index = bipolarReadoutIndex(spatial_size,dim);
+signal_flat = reshape(raw,[numvox numte]);
+strength = zeros(numvox,1,class(raw));
+for echo = 1:numte
+    strength = max(strength,abs(signal_flat(:,echo)));
+end
+if isempty(opts.bipolar_mask)
+    fit_mask = bipolarSignalMask(strength);
+else
+    fit_mask = logical(gather(opts.bipolar_mask(:)));
+end
+fit_mask = fit_mask & isfinite(strength) & strength > 0;
+inner_opts = opts;
+inner_opts.fit_bipolar = false;
+inner_opts.bipolar_mask = [];
+plain_available = false;
+compare_input_seed = false;
+if ~isempty(opts.bipolar_phase0)
+    idealProgress(opts,true,'Bipolar correction: using supplied phase seed');
+    coeff = double(opts.bipolar_phase0(:).');
+    fit_seed = f0;
+else
+    idealProgress(opts,true,'Bipolar correction: plain IDEAL seed fit');
+    inner_opts.progress_label = 'Bipolar correction / plain IDEAL seed';
+    [plain_w,plain_f,plain_freq,plain_iter,plain_model,plain_r2,~,plain_bad] = ...
+        fit_IDEAL(raw,te,f0,r20,inner_opts);
+    plain_available = true;
+    profile_f0 = plain_freq;
+    invalid_seed = ~isfinite(profile_f0);
+    profile_f0(invalid_seed) = f0(invalid_seed);
+    input_triplet = bipolarInitialPhase( ...
+        signal_flat,te,f0,fit_mask,readout_index,opts);
+    idealProgress(opts,true,'Bipolar correction: phase-profile search');
+    input_coeff = bipolarProfileInitial( ...
+        signal_flat,te,f0,r20,f_fat,opts.fat_amplitudes, ...
+        fit_mask,readout_index,opts,input_triplet);
+    triplet_seed = bipolarInitialPhase( ...
+        signal_flat,te,profile_f0,fit_mask,readout_index,opts);
+    coeff = bipolarProfileInitial( ...
+        signal_flat,te,profile_f0,r20,f_fat,opts.fat_amplitudes, ...
+        fit_mask,readout_index,opts,triplet_seed);
+    fit_seed = profile_f0;
+    compare_input_seed = true;
+    ill_conditioned = plain_bad;
+end
+coeff(1) = min(max(coeff(1),-opts.bipolar_max_slope),opts.bipolar_max_slope);
+if plain_available && all(coeff == 0)
+    water = plain_w; fat = plain_f; freq = plain_freq;
+    iter = plain_iter; model_corrected = plain_model; R2s_fit = plain_r2;
+    fit_seed = f0;
+else
+    idealProgress(opts,true,'Bipolar correction: fitting corrected echoes');
+    inner_opts.progress_label = 'Bipolar correction / corrected IDEAL fit';
+    [corrected,~] = bipolarPhaseApply(raw,coeff,readout_index,dim,-1);
+    [water,fat,freq,iter,model_corrected,R2s_fit,~,ill_conditioned] = fit_IDEAL(corrected,te,fit_seed,r20,inner_opts);
+
+    clear corrected
+end
+[model,phase_vector] = bipolarPhaseApply( ...
+    model_corrected,coeff,readout_index,dim,+1);
+best_sse = bipolarMaskedSSE(raw,model,fit_mask);
+if any(coeff ~= 0)
+    if ~plain_available
+        idealProgress(opts,true,'Bipolar correction: plain IDEAL comparison fit');
+        inner_opts.progress_label = 'Bipolar correction / comparison fit';
+        [plain_w,plain_f,plain_freq,plain_iter,plain_model,plain_r2,~,plain_bad] = ...
+            fit_IDEAL(raw,te,f0,r20,inner_opts);
+    end
+    plain_sse = bipolarMaskedSSE(raw,plain_model,fit_mask);
+    if isfinite(plain_sse) && plain_sse <= best_sse
+        coeff = [0 0];
+        water = plain_w; fat = plain_f; freq = plain_freq;
+        iter = plain_iter; model = plain_model;
+        model_corrected = plain_model; R2s_fit = plain_r2;
+        phase_vector = zeros(numvox,1);
+        fit_seed = f0;
+        best_sse = plain_sse;
+        ill_conditioned = plain_bad;
+    end
+end
+clear plain_w plain_f plain_freq plain_iter plain_model plain_r2 plain_bad
+if compare_input_seed && any(input_coeff ~= 0)
+    input_coeff(1) = min(max(input_coeff(1), ...
+        -opts.bipolar_max_slope),opts.bipolar_max_slope);
+    slope_difference = abs(input_coeff(1)-coeff(1)) * ...
+        (max(readout_index)-min(readout_index));
+    intercept_difference = abs(angle(exp(2i*(input_coeff(2)-coeff(2)))))/2;
+    if slope_difference+intercept_difference > 0.01
+        idealProgress(opts,true, ...
+            'Bipolar correction: testing alternate phase seed');
+        inner_opts.progress_label = 'Bipolar correction / alternate-seed fit';
+        [input_signal,~] = bipolarPhaseApply( ...
+            raw,input_coeff,readout_index,dim,-1);
+        [input_water, input_fat, input_freq, input_iter, ...
+            input_corrected_model, input_R2s, ~, input_ill_conditioned] = ...
+            fit_IDEAL(input_signal,te,f0,r20,inner_opts);
+
+        clear input_signal
+        [input_model,input_phase] = bipolarPhaseApply( ...
+            input_corrected_model,input_coeff,readout_index,dim,+1);
+        input_sse = bipolarMaskedSSE(raw,input_model,fit_mask);
+        if isfinite(input_sse) && input_sse < best_sse
+            coeff = input_coeff;
+            water = input_water;
+            fat = input_fat;
+            freq = input_freq;
+            iter = input_iter;
+            model = input_model;
+            model_corrected = input_corrected_model;
+            R2s_fit = input_R2s;
+            phase_vector = input_phase;
+            fit_seed = f0;
+            best_sse = input_sse;
+            ill_conditioned = input_ill_conditioned;
+        end
+        clear input_water input_fat input_freq input_iter input_corrected_model
+        clear input_R2s input_model input_phase input_ill_conditioned
+    end
+end
+accepted_updates = 0;
+for outer = 1:opts.bipolar_outer_iterations
+    idealProgress(opts,true,'Bipolar correction: phase update %d/%d', ...
+        outer,opts.bipolar_outer_iterations);
+    proposal = bipolarPhaseUpdate( ...
+        raw,model_corrected,readout_index,fit_mask,dim,opts.bipolar_max_slope,coeff);
+    delta = proposal-coeff;
+    delta(2) = angle(exp(1i*delta(2)));
+    if abs(delta(1)) < 1e-5 && abs(delta(2)) < 1e-3
+        break
+    end
+    improved = false;
+    for fraction = [1 0.5 0.25 0.125]
+        idealProgress(opts,true, ...
+            'Bipolar correction: testing phase step %.3g',fraction);
+        inner_opts.progress_label = sprintf( ...
+            'Bipolar correction / phase step %.3g',fraction);
+        trial = coeff+fraction*delta;
+        trial(1) = min(max(trial(1),-opts.bipolar_max_slope),opts.bipolar_max_slope);
+        [trial_signal,~] = bipolarPhaseApply(raw,trial,readout_index,dim,-1);
+        % Score the proposed phase update in the original echo domain.
+        [trial_water, trial_fat, trial_freq, trial_iter, ...
+            trial_corrected_model, trial_R2s, ~, trial_ill_conditioned] = ...
+            fit_IDEAL(trial_signal,te,fit_seed,r20,inner_opts);
+
+        clear trial_signal
+        [trial_model,trial_phase] = bipolarPhaseApply( ...
+            trial_corrected_model,trial,readout_index,dim,+1);
+        trial_sse = bipolarMaskedSSE(raw,trial_model,fit_mask);
+        if isfinite(trial_sse) && trial_sse < best_sse
+            coeff = trial;
+            water = trial_water;
+            fat = trial_fat;
+            freq = trial_freq;
+            iter = trial_iter;
+            model = trial_model;
+            model_corrected = trial_corrected_model;
+            R2s_fit = trial_R2s;
+            phase_vector = trial_phase;
+            best_sse = trial_sse;
+            accepted_updates = accepted_updates+1;
+            improved = true;
+            ill_conditioned = trial_ill_conditioned;
+            clear trial_water trial_fat trial_freq trial_iter trial_corrected_model
+            clear trial_R2s trial_model trial_phase trial_ill_conditioned
+            break
+        end
+        clear trial_water trial_fat trial_freq trial_iter trial_corrected_model
+        clear trial_R2s trial_model trial_phase trial_ill_conditioned
+    end
+    if ~improved
+        break
+    end
+end
+info = struct('slope_rad_per_voxel',coeff(1), ...
+    'intercept_rad',coeff(2), ...
+    'readout_dim',dim, ...
+    'phase_map',reshape(phase_vector,spatial_size), ...
+    'accepted_updates',accepted_updates, ...
+    'masked_signal_sse',best_sse, ...
+    'mask_voxels',nnz(fit_mask));
 
 function [water,fat,freq,iter,model,R2s_fit,info,ill_conditioned] = fitBipolarPerSlice( ...
     raw,te,f_fat,f0,r20,max_iter,opts,matrix_size)
@@ -1635,38 +1867,42 @@ for outer = 1:opts.bipolar_outer_iterations
     inner_opts.progress_label = sprintf( ...
         'Bipolar correction / slice-offset fit %d/%d', ...
         outer,opts.bipolar_outer_iterations);
-    [tw,tf,tfr,ti,tm,tr2,~,trial_bad] = fit_IDEAL(corrected,te,f0,r20,inner_opts);
+    % Fit the corrected echoes, then restore their phase before scoring each slice.
+    [trial_water, trial_fat, trial_freq, trial_iter, ...
+        trial_corrected_model, trial_R2s, ~, trial_ill_conditioned] = ...
+        fit_IDEAL(corrected,te,f0,r20,inner_opts);
 
     clear corrected
-    trial_model = tm;
+    trial_model = trial_corrected_model;
     for echo = 1:numte
         if mod(echo,2)==1
-            trial_model(:,:,:,echo) = tm(:,:,:,echo).*phase_factor;
+            trial_model(:,:,:,echo) = trial_corrected_model(:,:,:,echo).*phase_factor;
         else
-            trial_model(:,:,:,echo) = tm(:,:,:,echo).*conj(phase_factor);
+            trial_model(:,:,:,echo) = trial_corrected_model(:,:,:,echo).*conj(phase_factor);
         end
     end
-    clear tm phase_factor
+    clear trial_corrected_model phase_factor
     any_accepted = false;
     for slice = 1:nz
         trial_sse = bipolarMaskedSSE( ...
             raw(:,:,slice,:),trial_model(:,:,slice,:),mask(:,:,slice));
         if isfinite(trial_sse) && trial_sse<masked_signal_sse(slice)
-            water(:,:,slice) = tw(:,:,slice);
-            fat(:,:,slice) = tf(:,:,slice);
-            freq(:,:,slice) = tfr(:,:,slice);
-            R2s_fit(:,:,slice) = tr2(:,:,slice);
+            water(:,:,slice) = trial_water(:,:,slice);
+            fat(:,:,slice) = trial_fat(:,:,slice);
+            freq(:,:,slice) = trial_freq(:,:,slice);
+            R2s_fit(:,:,slice) = trial_R2s(:,:,slice);
             model(:,:,slice,:) = trial_model(:,:,slice,:);
             phase_map(:,:,slice) = trial_phase(:,:,slice);
             intercept(slice) = intercept(slice)+delta_fill(slice);
             masked_signal_sse(slice) = trial_sse;
             accepted_updates(slice) = accepted_updates(slice)+1;
-            ill_conditioned(:,:,slice) = trial_bad(:,:,slice);
+            ill_conditioned(:,:,slice) = trial_ill_conditioned(:,:,slice);
             any_accepted = true;
         end
     end
-    iter = max(iter,ti);
-    clear tw tf tfr tr2 trial_model trial_phase trial_bad
+    iter = max(iter,trial_iter);
+    clear trial_water trial_fat trial_freq trial_R2s trial_model
+    clear trial_phase trial_ill_conditioned
     if ~any_accepted
         break
     end
@@ -1679,7 +1915,6 @@ info = struct('slope_rad_per_voxel',repmat(slope,nz,1), ...
     'masked_signal_sse',masked_signal_sse, ...
     'mask_voxels',mask_voxels, ...
     'borrowed_slices',~reliable);
-
 
 function [water,fat,freq,iter,model,R2s_fit,info,ill_conditioned] = fitBipolarIndependentSlices( ...
     raw,te,f_fat,f0,r20,max_iter,opts,matrix_size)
@@ -1776,22 +2011,25 @@ for slice = 1:nz
         'Bipolar correction / slice %d/%d',slice,nz);
     idealProgress(opts,true,'%s',slice_opts.progress_label);
     slice_signal = reshape(raw(:,:,slice,:),[nx ny 1 numte]);
-    [sw,sf,sfr,si,sm,sr2,bi,slice_bad] = fit_IDEAL(slice_signal,te,f0(:,:,slice),r20(:,:,slice),slice_opts);
+    % Estimate a separate ramp for each reliable slice.
+    [slice_water, slice_fat, slice_freq, slice_iter, ...
+        slice_fit_model, slice_R2s, slice_info, slice_ill_conditioned] = ...
+        fit_IDEAL(slice_signal,te,f0(:,:,slice),r20(:,:,slice),slice_opts);
 
 
-    water(:,:,slice) = reshape(sw,[nx ny]);
-    fat(:,:,slice) = reshape(sf,[nx ny]);
-    freq(:,:,slice) = reshape(sfr,[nx ny]);
-    R2s_fit(:,:,slice) = reshape(sr2,[nx ny]);
-    model(:,:,slice,:) = reshape(sm,[nx ny 1 numte]);
-    phase_map(:,:,slice) = reshape(bi.phase_map,[nx ny]);
-    slope(slice) = bi.slope_rad_per_voxel;
-    intercept(slice) = bi.intercept_rad;
-    accepted_updates(slice) = bi.accepted_updates;
-    masked_signal_sse(slice) = bi.masked_signal_sse;
-    mask_voxels(slice) = bi.mask_voxels;
-    ill_conditioned(:,:,slice) = reshape(slice_bad,[nx ny]);
-    iter = max(iter,si);
+    water(:,:,slice) = reshape(slice_water,[nx ny]);
+    fat(:,:,slice) = reshape(slice_fat,[nx ny]);
+    freq(:,:,slice) = reshape(slice_freq,[nx ny]);
+    R2s_fit(:,:,slice) = reshape(slice_R2s,[nx ny]);
+    model(:,:,slice,:) = reshape(slice_fit_model,[nx ny 1 numte]);
+    phase_map(:,:,slice) = reshape(slice_info.phase_map,[nx ny]);
+    slope(slice) = slice_info.slope_rad_per_voxel;
+    intercept(slice) = slice_info.intercept_rad;
+    accepted_updates(slice) = slice_info.accepted_updates;
+    masked_signal_sse(slice) = slice_info.masked_signal_sse;
+    mask_voxels(slice) = slice_info.mask_voxels;
+    ill_conditioned(:,:,slice) = reshape(slice_ill_conditioned,[nx ny]);
+    iter = max(iter,slice_iter);
 end
 if any(~reliable)
     anchors = find(reliable);
@@ -1822,19 +2060,22 @@ if any(~reliable)
         slice_signal = reshape(raw(:,:,slice,:),[nx ny 1 numte]);
         [corrected,~] = bipolarPhaseApply( ...
             slice_signal,coeff,index,opts.bipolar_readout_dim,-1);
-        [sw,sf,sfr,si,sm,sr2,~,slice_bad] = fit_IDEAL(corrected,te,f0(:,:,slice),r20(:,:,slice),inner_opts);
+        % Refit the slice using the borrowed phase ramp.
+        [slice_water, slice_fat, slice_freq, slice_iter, ...
+            slice_fit_model, slice_R2s, ~, slice_ill_conditioned] = ...
+            fit_IDEAL(corrected,te,f0(:,:,slice),r20(:,:,slice),inner_opts);
 
 
         [raw_model,phase] = bipolarPhaseApply( ...
-            sm,coeff,index,opts.bipolar_readout_dim,+1);
-        water(:,:,slice) = reshape(sw,[nx ny]);
-        fat(:,:,slice) = reshape(sf,[nx ny]);
-        freq(:,:,slice) = reshape(sfr,[nx ny]);
-        R2s_fit(:,:,slice) = reshape(sr2,[nx ny]);
+            slice_fit_model,coeff,index,opts.bipolar_readout_dim,+1);
+        water(:,:,slice) = reshape(slice_water,[nx ny]);
+        fat(:,:,slice) = reshape(slice_fat,[nx ny]);
+        freq(:,:,slice) = reshape(slice_freq,[nx ny]);
+        R2s_fit(:,:,slice) = reshape(slice_R2s,[nx ny]);
         model(:,:,slice,:) = reshape(raw_model,[nx ny 1 numte]);
         phase_map(:,:,slice) = reshape(phase,[nx ny]);
         slope(slice) = coeff(1); intercept(slice) = coeff(2);
-        ill_conditioned(:,:,slice) = reshape(slice_bad,[nx ny]);
+        ill_conditioned(:,:,slice) = reshape(slice_ill_conditioned,[nx ny]);
         if ~isempty(opts.bipolar_mask)
             slice_mask = mask(:,:,slice);
         else
@@ -1844,7 +2085,7 @@ if any(~reliable)
         masked_signal_sse(slice) = bipolarMaskedSSE( ...
             slice_signal,raw_model,slice_mask);
         mask_voxels(slice) = calibration_counts(slice);
-        iter = max(iter,si);
+        iter = max(iter,slice_iter);
     end
 end
 info = struct('slope_rad_per_voxel',slope, ...
@@ -1855,187 +2096,96 @@ info = struct('slope_rad_per_voxel',slope, ...
     'mask_voxels',mask_voxels, ...
     'borrowed_slices',~reliable);
 
+function [water,fat,freq,iter,model,R2s_fit,info,ill_conditioned] = ...
+    fitBipolarSharedCandidates(raw,te,f_fat,f0,r20,max_iter,opts,matrix_size,cal)
+% Keep one shared slope and test an alternative intercept on each slice.
 
-function [water,fat,freq,iter,model,R2s_fit,info,ill_conditioned] = fitBipolar( ...
-    raw,te,f_fat,f0,r20,max_iter,opts,matrix_size)
-% A single spatial ramp is shared by all voxels. Estimate it before the
-% GPU wrapper divides voxels into chunks, then alternate with IDEAL fits.
 raw = gather(raw);
 f0 = gather(f0);
 r20 = gather(r20);
-spatial_size = idealSpatialSize(matrix_size);
-numte = matrix_size(end);
-numvox = prod(spatial_size);
-dim = opts.bipolar_readout_dim;
-readout_index = bipolarReadoutIndex(spatial_size,dim);
-signal_flat = reshape(raw,[numvox numte]);
-strength = zeros(numvox,1,class(raw));
-for echo = 1:numte
-    strength = max(strength,abs(signal_flat(:,echo)));
-end
-if isempty(opts.bipolar_mask)
-    fit_mask = bipolarSignalMask(strength);
-else
-    fit_mask = logical(gather(opts.bipolar_mask(:)));
-end
-fit_mask = fit_mask & isfinite(strength) & strength > 0;
+spatial = matrix_size(1:3);
+nz = spatial(3);
+numte = matrix_size(4);
+index = bipolarReadoutIndex(spatial,opts.bipolar_readout_dim);
+flat = reshape(raw,[],numte);
+
+% Fit the original echoes with the calibration mask to get alternative intercepts.
+[~,~,~,direct_iter,~,~,direct_info] = fitBipolarPerSlice( ...
+    raw,te,f_fat,f0,r20,max_iter,opts,matrix_size);
+direct_intercept = direct_info.intercept_rad(:);
+clear direct_info
+
+% Remove the calibration ramp first, then fit the remaining phase.
+initial_slope = median(cal.refined_slope_rad_per_voxel( ...
+    ~cal.refined_borrowed_slices));
+seed = [repmat(initial_slope,nz,1), cal.refined_intercept_rad(:)];
+corrected = bipolarCalibrationCorrect(flat,spatial,numte,index,seed);
+opts.bipolar_phase0 = [0 0];
+
+[water,fat,freq,iter,model,R2s_fit,info,ill_conditioned] = ...
+    fitBipolarPerSlice(corrected,te,f_fat,f0,r20,max_iter,opts,matrix_size);
+clear corrected
+
+% Negating the coefficients restores the original echo phases.
+model = bipolarCalibrationCorrect( ...
+    reshape(model,[],numte),spatial,numte,index,-seed);
+x = reshape(double(index)-(max(index)+1)/2,spatial);
+info.phase_map = info.phase_map + ...
+    (initial_slope.*x + reshape(seed(:,2),1,1,[]));
+
+slope = info.shared_slope_rad_per_voxel + initial_slope;
+info.shared_slope_rad_per_voxel = slope;
+info.slope_rad_per_voxel = repmat(slope,nz,1);
+info.intercept_rad = info.intercept_rad(:) + seed(:,2);
+
+% Hold the shared slope fixed and refit with the direct-fit intercepts.
+trial = [repmat(slope,nz,1), direct_intercept];
+corrected = bipolarCalibrationCorrect(flat,spatial,numte,index,trial);
+
 inner_opts = opts;
 inner_opts.fit_bipolar = false;
+inner_opts.bipolar_per_slice = false;
+inner_opts.bipolar_calibrate = false;
+inner_opts.bipolar_phase0 = [];
 inner_opts.bipolar_mask = [];
-plain_available = false;
-compare_input_seed = false;
-if ~isempty(opts.bipolar_phase0)
-    idealProgress(opts,true,'Bipolar correction: using supplied phase seed');
-    coeff = double(opts.bipolar_phase0(:).');
-    fit_seed = f0;
-else
-    idealProgress(opts,true,'Bipolar correction: plain IDEAL seed fit');
-    inner_opts.progress_label = 'Bipolar correction / plain IDEAL seed';
-    [plain_w,plain_f,plain_freq,plain_iter,plain_model,plain_r2,~,plain_bad] = ...
-        fit_IDEAL(raw,te,f0,r20,inner_opts);
-    plain_available = true;
-    profile_f0 = plain_freq;
-    invalid_seed = ~isfinite(profile_f0);
-    profile_f0(invalid_seed) = f0(invalid_seed);
-    input_triplet = bipolarInitialPhase( ...
-        signal_flat,te,f0,fit_mask,readout_index,opts);
-    idealProgress(opts,true,'Bipolar correction: phase-profile search');
-    input_coeff = bipolarProfileInitial( ...
-        signal_flat,te,f0,r20,f_fat,opts.fat_amplitudes, ...
-        fit_mask,readout_index,opts,input_triplet);
-    triplet_seed = bipolarInitialPhase( ...
-        signal_flat,te,profile_f0,fit_mask,readout_index,opts);
-    coeff = bipolarProfileInitial( ...
-        signal_flat,te,profile_f0,r20,f_fat,opts.fat_amplitudes, ...
-        fit_mask,readout_index,opts,triplet_seed);
-    fit_seed = profile_f0;
-    compare_input_seed = true;
-    ill_conditioned = plain_bad;
+
+[trial_water, trial_fat, trial_freq, trial_iter, ...
+    trial_model, trial_R2s, ~, trial_ill_conditioned] = ...
+    fit_IDEAL(corrected,te,f0,r20,inner_opts);
+clear corrected
+
+trial_model = bipolarCalibrationCorrect( ...
+    reshape(trial_model,[],numte),spatial,numte,index,-trial);
+
+iter = max([direct_iter,iter,trial_iter]);
+info.used_f1a_intercept = false(nz,1);
+info.f1a_sse_improvement_pct = nan(nz,1);
+% Switch intercepts only when the full-slice SSE falls by more than 1%.
+for k = 1:nz
+    signal = double(raw(:,:,k,:));
+    trial_sse = sum(abs(signal-double(trial_model(:,:,k,:))).^2,'all');
+    current_sse = sum(abs(signal-double(model(:,:,k,:))).^2,'all');
+    if isfinite(trial_sse) && isfinite(current_sse) && current_sse > 0
+        info.f1a_sse_improvement_pct(k) = 100*(current_sse-trial_sse)/current_sse;
+    end
+    if isfinite(trial_sse) && isfinite(current_sse) && trial_sse < 0.99*current_sse
+        water(:,:,k) = trial_water(:,:,k);
+        fat(:,:,k) = trial_fat(:,:,k);
+        freq(:,:,k) = trial_freq(:,:,k);
+        R2s_fit(:,:,k) = trial_R2s(:,:,k);
+        ill_conditioned(:,:,k) = trial_ill_conditioned(:,:,k);
+        model(:,:,k,:) = trial_model(:,:,k,:);
+        info.intercept_rad(k) = direct_intercept(k);
+        info.phase_map(:,:,k) = slope*x(:,:,k) + direct_intercept(k);
+        info.used_f1a_intercept(k) = true;
+    end
+
+    info.masked_signal_sse(k) = bipolarMaskedSSE( ...
+        raw(:,:,k,:),model(:,:,k,:),cal.mask(:,:,k));
 end
-coeff(1) = min(max(coeff(1),-opts.bipolar_max_slope),opts.bipolar_max_slope);
-if plain_available && all(coeff == 0)
-    water = plain_w; fat = plain_f; freq = plain_freq;
-    iter = plain_iter; model_corrected = plain_model; R2s_fit = plain_r2;
-    fit_seed = f0;
-else
-    idealProgress(opts,true,'Bipolar correction: fitting corrected echoes');
-    inner_opts.progress_label = 'Bipolar correction / corrected IDEAL fit';
-    [corrected,~] = bipolarPhaseApply(raw,coeff,readout_index,dim,-1);
-    [water,fat,freq,iter,model_corrected,R2s_fit,~,ill_conditioned] = fit_IDEAL(corrected,te,fit_seed,r20,inner_opts);
-
-    clear corrected
-end
-[model,phase_vector] = bipolarPhaseApply( ...
-    model_corrected,coeff,readout_index,dim,+1);
-best_sse = bipolarMaskedSSE(raw,model,fit_mask);
-if any(coeff ~= 0)
-    if ~plain_available
-        idealProgress(opts,true,'Bipolar correction: plain IDEAL comparison fit');
-        inner_opts.progress_label = 'Bipolar correction / comparison fit';
-        [plain_w,plain_f,plain_freq,plain_iter,plain_model,plain_r2,~,plain_bad] = ...
-            fit_IDEAL(raw,te,f0,r20,inner_opts);
-    end
-    plain_sse = bipolarMaskedSSE(raw,plain_model,fit_mask);
-    if isfinite(plain_sse) && plain_sse <= best_sse
-        coeff = [0 0];
-        water = plain_w; fat = plain_f; freq = plain_freq;
-        iter = plain_iter; model = plain_model;
-        model_corrected = plain_model; R2s_fit = plain_r2;
-        phase_vector = zeros(numvox,1);
-        fit_seed = f0;
-        best_sse = plain_sse;
-        ill_conditioned = plain_bad;
-    end
-end
-clear plain_w plain_f plain_freq plain_iter plain_model plain_r2 plain_bad
-if compare_input_seed && any(input_coeff ~= 0)
-    input_coeff(1) = min(max(input_coeff(1), ...
-        -opts.bipolar_max_slope),opts.bipolar_max_slope);
-    slope_difference = abs(input_coeff(1)-coeff(1)) * ...
-        (max(readout_index)-min(readout_index));
-    intercept_difference = abs(angle(exp(2i*(input_coeff(2)-coeff(2)))))/2;
-    if slope_difference+intercept_difference > 0.01
-        idealProgress(opts,true, ...
-            'Bipolar correction: testing alternate phase seed');
-        inner_opts.progress_label = 'Bipolar correction / alternate-seed fit';
-        [input_signal,~] = bipolarPhaseApply( ...
-            raw,input_coeff,readout_index,dim,-1);
-        [iw,if_,ifr,ii,im,ir2,~,input_bad] = fit_IDEAL(input_signal,te,f0,r20,inner_opts);
-
-        clear input_signal
-        [input_model,input_phase] = bipolarPhaseApply( ...
-            im,input_coeff,readout_index,dim,+1);
-        input_sse = bipolarMaskedSSE(raw,input_model,fit_mask);
-        if isfinite(input_sse) && input_sse < best_sse
-            coeff = input_coeff;
-            water = iw; fat = if_; freq = ifr; iter = ii;
-            model = input_model; model_corrected = im; R2s_fit = ir2;
-            phase_vector = input_phase;
-            fit_seed = f0;
-            best_sse = input_sse;
-            ill_conditioned = input_bad;
-        end
-        clear iw if_ ifr ii im ir2 input_model input_phase input_bad
-    end
-end
-accepted_updates = 0;
-for outer = 1:opts.bipolar_outer_iterations
-    idealProgress(opts,true,'Bipolar correction: phase update %d/%d', ...
-        outer,opts.bipolar_outer_iterations);
-    proposal = bipolarPhaseUpdate( ...
-        raw,model_corrected,readout_index,fit_mask,dim,opts.bipolar_max_slope,coeff);
-    delta = proposal-coeff;
-    delta(2) = angle(exp(1i*delta(2)));
-    if abs(delta(1)) < 1e-5 && abs(delta(2)) < 1e-3
-        break
-    end
-    improved = false;
-    for fraction = [1 0.5 0.25 0.125]
-        idealProgress(opts,true, ...
-            'Bipolar correction: testing phase step %.3g',fraction);
-        inner_opts.progress_label = sprintf( ...
-            'Bipolar correction / phase step %.3g',fraction);
-        trial = coeff+fraction*delta;
-        trial(1) = min(max(trial(1),-opts.bipolar_max_slope),opts.bipolar_max_slope);
-        [trial_signal,~] = bipolarPhaseApply(raw,trial,readout_index,dim,-1);
-        [tw,tf,tfr,ti,tm,tr2,~,trial_bad] = fit_IDEAL(trial_signal,te,fit_seed,r20,inner_opts);
-
-        clear trial_signal
-        [trial_model,trial_phase] = bipolarPhaseApply( ...
-            tm,trial,readout_index,dim,+1);
-        trial_sse = bipolarMaskedSSE(raw,trial_model,fit_mask);
-        if isfinite(trial_sse) && trial_sse < best_sse
-            coeff = trial;
-            water = tw; fat = tf; freq = tfr; iter = ti;
-            model = trial_model; model_corrected = tm; R2s_fit = tr2;
-            phase_vector = trial_phase;
-            best_sse = trial_sse;
-            accepted_updates = accepted_updates+1;
-            improved = true;
-            ill_conditioned = trial_bad;
-            clear tw tf tfr ti tm tr2 trial_model trial_phase trial_bad
-            break
-        end
-        clear tw tf tfr ti tm tr2 trial_model trial_phase trial_bad
-    end
-    if ~improved
-        break
-    end
-end
-info = struct('slope_rad_per_voxel',coeff(1), ...
-    'intercept_rad',coeff(2), ...
-    'readout_dim',dim, ...
-    'phase_map',reshape(phase_vector,spatial_size), ...
-    'accepted_updates',accepted_updates, ...
-    'masked_signal_sse',best_sse, ...
-    'mask_voxels',nnz(fit_mask));
 
 
-function index = bipolarReadoutIndex(spatial_size,dim)
-count = prod(spatial_size);
-stride = prod(spatial_size(1:dim-1));
-index = mod(floor((0:count-1).'./stride),spatial_size(dim))+1;
-
+% ─── Phase estimation ────────────────────────────────────────────────────────
 
 function coeff = bipolarInitialPhase(signal,te,f0,mask,index,opts)
 % The echo-neighbor ratio supplies a ramp seed. Remove the field phase
@@ -2078,7 +2228,6 @@ slope = sum(w.*(readout-x_mean).*(phase-phase_mean))/denom;
 slope = min(max(slope,-opts.bipolar_max_slope),opts.bipolar_max_slope);
 intercept = sum(w.*(phase-slope*readout))/sum(w);
 coeff = [slope, angle(exp(1i*4*intercept))/4];
-
 
 function coeff = bipolarProfileInitial( ...
     signal,te,f0,r20,f_fat,fat_amplitudes,mask,index,opts,triplet_seed)
@@ -2146,9 +2295,9 @@ for refinement = 1:2
     intercept_step = intercept_step/5;
 end
 
-
 function score = bipolarProfileScore( ...
     coeff,signal,te,readout,parity,fat_basis,freq,r2,energy)
+% Compare ramps by the residual after fitting water and fat on the sampled voxels.
 phase = coeff(1)*readout+coeff(2);
 corrected = (signal.*exp(-1i*phase*parity)).';
 [~,~,~,~,~,~,sse] = r2LinearFit( ...
@@ -2158,8 +2307,8 @@ if ~isfinite(score)
     score = inf;
 end
 
-
 function coeff = bipolarPhaseUpdate(raw,model,index,mask,dim,max_slope,current)
+% Combine odd and even echoes with opposite polarity, then search for the best slope.
 numvox = numel(index);
 numte = numel(raw)/numvox;
 signal = reshape(raw,[numvox numte]);
@@ -2189,7 +2338,16 @@ end
 coeff = [slopes(j), angle(correlation_sum(j))];
 
 
+% ─── Bipolar utilities ───────────────────────────────────────────────────────
+
+function index = bipolarReadoutIndex(spatial_size,dim)
+% Map each flattened voxel to its position along the readout axis.
+count = prod(spatial_size);
+stride = prod(spatial_size(1:dim-1));
+index = mod(floor((0:count-1).'./stride),spatial_size(dim))+1;
+
 function [output,phase] = bipolarPhaseApply(signal,coeff,index,dim,direction)
+% Remove the phase for fitting or restore it to compare the model with measured echoes.
 matrix_size = size(signal);
 numte = matrix_size(end);
 numvox = numel(index);
@@ -2210,8 +2368,8 @@ for echo = 1:numte
 end
 output = reshape(result,matrix_size);
 
-
 function sse = bipolarMaskedSSE(signal,model,mask)
+% Sum squared residuals over the selected voxels and all echoes.
 numvox = numel(mask);
 numte = numel(signal)/numvox;
 signal = reshape(signal,[numvox numte]);
@@ -2222,6 +2380,19 @@ for echo = 1:numte
     residual = signal(mask,echo)-model(mask,echo);
     sse = sse+double(sum(abs(residual).^2));
 end
+
+function mask = bipolarSignalMask(strength)
+% Cap the automatic 5% threshold to limit the effect of bright outliers.
+mask = isfinite(strength) & strength > 0;
+values = strength(mask);
+if isempty(values)
+    return
+end
+reference = min(max(values),15*prctile(values,90));
+mask = mask & strength > 0.05*reference;
+
+
+% ─── General utilities ───────────────────────────────────────────────────────
 
 function idealProgress(opts,force,format,varargin)
 % Throttle routine iteration updates while preserving stage transitions.
@@ -2264,9 +2435,9 @@ function hint = idealClosestOption(name,known)
     if best > max(2,round(0.25*numel(name)))
         hint = '';   % nothing close enough to suggest
     end
-    
+
 function d = idealEditDistance(a,b)
-% Levenshtein distance. MATLAB's editDistance needs the Text Analytics Toolbox.
+% Levenshtein distance.
 previous = 0:numel(b);
 for i = 1:numel(a)
     current = [i zeros(1,numel(b))];
@@ -2277,124 +2448,3 @@ for i = 1:numel(a)
     previous = current;
 end
 d = previous(end);
-
-function b = bipolarChooseIntercept(flat,te,f0,r2,index,mask,c,ne,o)
-% Resolve the two triplet branches modulo pi using short fixed-R2* fits.
-pool = find(mask);
-n = min(256,numel(pool));
-pick = pool(round(linspace(1,numel(pool),n)));
-x = double(index(pick))-(max(index)+1)/2;
-v = double(flat(pick,1:ne));
-energy = max(sum(abs(v).^2,2),eps);
-o.use_gpu = false;
-o.show_progress = false;
-o.max_iter = min(o.max_iter,6);
-b = c(2);
-best = inf;
-for candidate = [c(2), c(2)+pi/2]
-    y = v.*exp(-1i*(c(1)*x+candidate)*((-1).^(0:ne-1)));
-    [~,~,~,~,model] = fit_IDEAL(reshape(y,[n 1 ne]), ...
-        te(1:ne),f0(pick),r2(pick),o);
-    score = mean(sum(abs(y-reshape(model,n,ne)).^2,2)./energy);
-    if isfinite(score) && score < best
-        best = score;
-        b = candidate;
-    end
-end
-b = angle(exp(2i*b))/2;
-
-function [water,fat,freq,iter,model,R2s_fit,info,ill_conditioned] = ...
-    fitBipolarSharedCandidates(raw,te,f_fat,f0,r20,max_iter,opts,matrix_size,cal)
-
-raw = gather(raw);
-f0 = gather(f0);
-r20 = gather(r20);
-spatial = matrix_size(1:3);
-nz = spatial(3);
-ne = matrix_size(4);
-index = bipolarReadoutIndex(spatial,opts.bipolar_readout_dim);
-flat = reshape(raw,[],ne);
-
-% F1a uses the calibrated mask on the original signal.
-[~,~,~,iterA,~,~,infoA] = fitBipolarPerSlice( ...
-    raw,te,f_fat,f0,r20,max_iter,opts,matrix_size);
-offsetA = infoA.intercept_rad(:);
-clear infoA
-
-% F1b fits residual phase after removing the calibration estimate.
-seedSlope = median(cal.refined_slope_rad_per_voxel( ...
-    ~cal.refined_borrowed_slices));
-seed = [repmat(seedSlope,nz,1), cal.refined_intercept_rad(:)];
-corrected = bipolarCalibrationCorrect(flat,spatial,ne,index,seed);
-opts.bipolar_phase0 = [0 0];
-
-[water,fat,freq,iter,model,R2s_fit,info,ill_conditioned] = ...
-    fitBipolarPerSlice(corrected,te,f_fat,f0,r20,max_iter,opts,matrix_size);
-clear corrected
-
-% Negating the coefficients restores the original echo phases.
-model = bipolarCalibrationCorrect( ...
-    reshape(model,[],ne),spatial,ne,index,-seed);
-x = reshape(double(index)-(max(index)+1)/2,spatial);
-info.phase_map = info.phase_map + ...
-    (seedSlope.*x + reshape(seed(:,2),1,1,[]));
-
-slope = info.shared_slope_rad_per_voxel + seedSlope;
-info.shared_slope_rad_per_voxel = slope;
-info.slope_rad_per_voxel = repmat(slope,nz,1);
-info.intercept_rad = info.intercept_rad(:) + seed(:,2);
-
-% Refit with F1b's final slope and F1a's final intercepts.
-trial = [repmat(slope,nz,1), offsetA];
-corrected = bipolarCalibrationCorrect(flat,spatial,ne,index,trial);
-
-inner = opts;
-inner.fit_bipolar = false;
-inner.bipolar_per_slice = false;
-inner.bipolar_calibrate = false;
-inner.bipolar_phase0 = [];
-inner.bipolar_mask = [];
-
-[tw,tf,tfr,ti,tm,tr2,~,trial_bad] = ...
-    fit_IDEAL(corrected,te,f0,r20,inner);
-clear corrected
-
-tm = bipolarCalibrationCorrect( ...
-    reshape(tm,[],ne),spatial,ne,index,-trial);
-
-iter = max([iterA,iter,ti]);
-info.used_f1a_intercept = false(nz,1);
-info.f1a_sse_improvement_pct = nan(nz,1);
-% Accept the alternative intercept only for >1% SSE reduction.
-for k = 1:nz
-    signal = double(raw(:,:,k,:));
-    sseA = sum(abs(signal-double(tm(:,:,k,:))).^2,'all');
-    sseB = sum(abs(signal-double(model(:,:,k,:))).^2,'all');
-    if isfinite(sseA) && isfinite(sseB) && sseB > 0
-        info.f1a_sse_improvement_pct(k) = 100*(sseB-sseA)/sseB;
-    end
-    if isfinite(sseA) && isfinite(sseB) && sseA < 0.99*sseB
-        water(:,:,k) = tw(:,:,k);
-        fat(:,:,k) = tf(:,:,k);
-        freq(:,:,k) = tfr(:,:,k);
-        R2s_fit(:,:,k) = tr2(:,:,k);
-        ill_conditioned(:,:,k) = trial_bad(:,:,k);
-        model(:,:,k,:) = tm(:,:,k,:);
-        info.intercept_rad(k) = offsetA(k);
-        info.phase_map(:,:,k) = slope*x(:,:,k) + offsetA(k);
-        info.used_f1a_intercept(k) = true;
-    end
-
-    info.masked_signal_sse(k) = bipolarMaskedSSE( ...
-        raw(:,:,k,:),model(:,:,k,:),cal.mask(:,:,k));
-end
-
-function mask = bipolarSignalMask(strength)
-% Cap the automatic 5% threshold to limit the effect of bright outliers.
-mask = isfinite(strength) & strength > 0;
-values = strength(mask);
-if isempty(values)
-    return
-end
-reference = min(max(values),15*prctile(values,90));
-mask = mask & strength > 0.05*reference;

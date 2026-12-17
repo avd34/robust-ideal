@@ -1208,7 +1208,7 @@ if isempty(opts.bipolar_mask)
     mask = false(nx,ny,nz);
     for slice = 1:nz
         strength = max(abs(raw(:,:,slice,:)),[],4);
-        mask(:,:,slice) = strength>0.05*max(strength(:));
+        mask(:,:,slice) = bipolarSignalMask(strength);
     end
 else
     mask = logical(reshape(gather(opts.bipolar_mask),[nx ny nz]));
@@ -1364,7 +1364,7 @@ for slice = 1:nz
         slice_mask = mask(:,:,slice);
     else
         slice_strength = max(abs(raw(:,:,slice,:)),[],4);
-        slice_mask = slice_strength > 0.05*max(slice_strength(:));
+        slice_mask = bipolarSignalMask(slice_strength);
     end
     calibration_count = nnz(slice_mask);
     calibration_counts(slice) = calibration_count;
@@ -1391,7 +1391,7 @@ if ~any(reliable)
             slice_mask = mask(:,:,slice);
         else
             slice_strength = max(abs(slice_signal),[],4);
-            slice_mask = slice_strength > 0.05*max(slice_strength(:));
+            slice_mask = bipolarSignalMask(slice_strength);
         end
         slice_sse(slice) = bipolarMaskedSSE( ...
             slice_signal,slice_model,slice_mask);
@@ -1531,7 +1531,7 @@ for echo = 1:numte
     strength = max(strength,abs(signal_flat(:,echo)));
 end
 if isempty(opts.bipolar_mask)
-    fit_mask = strength > 0.05*max(strength);
+    fit_mask = bipolarSignalMask(strength);
 else
     fit_mask = logical(gather(opts.bipolar_mask(:)));
 end
@@ -2080,3 +2080,13 @@ for k = 1:nz
     info.masked_signal_sse(k) = bipolarMaskedSSE( ...
         raw(:,:,k,:),model(:,:,k,:),cal.mask(:,:,k));
 end
+
+function mask = bipolarSignalMask(strength)
+% Cap the automatic 5% threshold to limit the effect of bright outliers.
+mask = isfinite(strength) & strength > 0;
+values = strength(mask);
+if isempty(values)
+    return
+end
+reference = min(max(values),15*prctile(values,90));
+mask = mask & strength > 0.05*reference;

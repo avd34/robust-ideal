@@ -2056,13 +2056,15 @@ tm = bipolarCalibrationCorrect( ...
 
 iter = max([iterA,iter,ti]);
 info.used_f1a_intercept = false(nz,1);
-
+info.f1a_sse_improvement_pct = nan(nz,1);
 % Accept the alternative intercept only for >1% SSE reduction.
 for k = 1:nz
     signal = double(raw(:,:,k,:));
     sseA = sum(abs(signal-double(tm(:,:,k,:))).^2,'all');
     sseB = sum(abs(signal-double(model(:,:,k,:))).^2,'all');
-
+    if isfinite(sseA) && isfinite(sseB) && sseB > 0
+        info.f1a_sse_improvement_pct(k) = 100*(sseB-sseA)/sseB;
+    end
     if isfinite(sseA) && isfinite(sseB) && sseA < 0.99*sseB
         water(:,:,k) = tw(:,:,k);
         fat(:,:,k) = tf(:,:,k);

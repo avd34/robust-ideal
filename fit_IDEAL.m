@@ -353,8 +353,16 @@ if opts.fit_bipolar
         opts.bipolar_calibrate = false;
     end
     if opts.bipolar_per_slice
-        [water,fat,freq,iter,model,R2s_fit,bipolar,ill_conditioned] = ...
-            fitBipolarPerSlice(s0,t,f_fat,f0,R2s,max_iter,opts,matrix_size);
+        if opts.bipolar_shared_slope && exist('calibration','var') && ...
+                any(~calibration.refined_borrowed_slices)
+
+            [water,fat,freq,iter,model,R2s_fit,bipolar,ill_conditioned] = ...
+                fitBipolarSharedCandidates(s0,t,f_fat,f0,R2s,max_iter, ...
+                    opts,matrix_size,calibration);
+        else
+            [water,fat,freq,iter,model,R2s_fit,bipolar,ill_conditioned] = ...
+                fitBipolarPerSlice(s0,t,f_fat,f0,R2s,max_iter,opts,matrix_size);
+        end
     else
         [water,fat,freq,iter,model,R2s_fit,bipolar,ill_conditioned] = fitBipolar( ...
             s0,t,f_fat,f0,R2s,max_iter,opts,matrix_size);
@@ -1005,6 +1013,13 @@ if opts.bipolar_per_slice
             local_coeff(slice,:) = bipolarInitialPhase( ...
                 flat(range,:),te,frequency(range), ...
                 preliminary(range),local_index,opts);
+
+            if opts.bipolar_shared_slope && all(isfinite(local_coeff(slice,:)))
+                local_coeff(slice,2) = bipolarChooseIntercept( ...
+                    flat(range,:),te,frequency(range),decay(range), ...
+                    local_index,preliminary(range),local_coeff(slice,:), ...
+                    cal_echoes,cal_opts);
+            end
         end
     end
     anchors = find(reliable & all(isfinite(local_coeff),2));
@@ -1018,7 +1033,11 @@ if opts.bipolar_per_slice
             refined_coeff = zeros(nz,2);
             refined_coeff(:,1) = interp1(anchors,local_coeff(anchors,1), ...
                 target,'linear','extrap');
-            unwrapped_intercept = unwrap(4*local_coeff(anchors,2))/4;
+            if opts.bipolar_shared_slope
+                unwrapped_intercept = unwrap(2*local_coeff(anchors,2))/2;
+            else
+                unwrapped_intercept = unwrap(4*local_coeff(anchors,2))/4;
+            end
             refined_coeff(:,2) = interp1(anchors,unwrapped_intercept, ...
                 target,'linear','extrap');
             refined_coeff(target<anchors(1),:) = ...
@@ -1950,3 +1969,112 @@ for i = 1:numel(a)
     previous = current;
 end
 d = previous(end);
+
+function b = bipolarChooseIntercept(flat,te,f0,r2,index,mask,c,ne,o)
+% Resolve the two triplet branches modulo pi using short fixed-R2* fits.
+pool = find(mask);
+n = min(256,numel(pool));
+pick = pool(round(linspace(1,numel(pool),n)));
+x = double(index(pick))-(max(index)+1)/2;
+v = double(flat(pick,1:ne));
+energy = max(sum(abs(v).^2,2),eps);
+o.use_gpu = false;
+o.show_progress = false;
+o.max_iter = min(o.max_iter,6);
+b = c(2);
+best = inf;
+for candidate = [c(2), c(2)+pi/2]
+    y = v.*exp(-1i*(c(1)*x+candidate)*((-1).^(0:ne-1)));
+    [~,~,~,~,model] = fit_IDEAL(reshape(y,[n 1 ne]), ...
+        te(1:ne),f0(pick),r2(pick),o);
+    score = mean(sum(abs(y-reshape(model,n,ne)).^2,2)./energy);
+    if isfinite(score) && score < best
+        best = score;
+        b = candidate;
+    end
+end
+b = angle(exp(2i*b))/2;
+
+function [water,fat,freq,iter,model,R2s_fit,info,ill_conditioned] = ...
+    fitBipolarSharedCandidates(raw,te,f_fat,f0,r20,max_iter,opts,matrix_size,cal)
+
+raw = gather(raw);
+f0 = gather(f0);
+r20 = gather(r20);
+spatial = matrix_size(1:3);
+nz = spatial(3);
+ne = matrix_size(4);
+index = bipolarReadoutIndex(spatial,opts.bipolar_readout_dim);
+flat = reshape(raw,[],ne);
+
+% F1a uses the calibrated mask on the original signal.
+[~,~,~,iterA,~,~,infoA] = fitBipolarPerSlice( ...
+    raw,te,f_fat,f0,r20,max_iter,opts,matrix_size);
+offsetA = infoA.intercept_rad(:);
+clear infoA
+
+% F1b fits residual phase after removing the calibration estimate.
+seedSlope = median(cal.refined_slope_rad_per_voxel( ...
+    ~cal.refined_borrowed_slices));
+seed = [repmat(seedSlope,nz,1), cal.refined_intercept_rad(:)];
+corrected = bipolarCalibrationCorrect(flat,spatial,ne,index,seed);
+opts.bipolar_phase0 = [0 0];
+
+[water,fat,freq,iter,model,R2s_fit,info,ill_conditioned] = ...
+    fitBipolarPerSlice(corrected,te,f_fat,f0,r20,max_iter,opts,matrix_size);
+clear corrected
+
+% Negating the coefficients restores the original echo phases.
+model = bipolarCalibrationCorrect( ...
+    reshape(model,[],ne),spatial,ne,index,-seed);
+x = reshape(double(index)-(max(index)+1)/2,spatial);
+info.phase_map = info.phase_map + ...
+    (seedSlope.*x + reshape(seed(:,2),1,1,[]));
+
+slope = info.shared_slope_rad_per_voxel + seedSlope;
+info.shared_slope_rad_per_voxel = slope;
+info.slope_rad_per_voxel = repmat(slope,nz,1);
+info.intercept_rad = info.intercept_rad(:) + seed(:,2);
+
+% Refit with F1b's final slope and F1a's final intercepts.
+trial = [repmat(slope,nz,1), offsetA];
+corrected = bipolarCalibrationCorrect(flat,spatial,ne,index,trial);
+
+inner = opts;
+inner.fit_bipolar = false;
+inner.bipolar_per_slice = false;
+inner.bipolar_calibrate = false;
+inner.bipolar_phase0 = [];
+inner.bipolar_mask = [];
+
+[tw,tf,tfr,ti,tm,tr2,~,trial_bad] = ...
+    fit_IDEAL(corrected,te,f0,r20,inner);
+clear corrected
+
+tm = bipolarCalibrationCorrect( ...
+    reshape(tm,[],ne),spatial,ne,index,-trial);
+
+iter = max([iterA,iter,ti]);
+info.used_f1a_intercept = false(nz,1);
+
+% Accept the alternative intercept only for >1% SSE reduction.
+for k = 1:nz
+    signal = double(raw(:,:,k,:));
+    sseA = sum(abs(signal-double(tm(:,:,k,:))).^2,'all');
+    sseB = sum(abs(signal-double(model(:,:,k,:))).^2,'all');
+
+    if isfinite(sseA) && isfinite(sseB) && sseA < 0.99*sseB
+        water(:,:,k) = tw(:,:,k);
+        fat(:,:,k) = tf(:,:,k);
+        freq(:,:,k) = tfr(:,:,k);
+        R2s_fit(:,:,k) = tr2(:,:,k);
+        ill_conditioned(:,:,k) = trial_bad(:,:,k);
+        model(:,:,k,:) = tm(:,:,k,:);
+        info.intercept_rad(k) = offsetA(k);
+        info.phase_map(:,:,k) = slope*x(:,:,k) + offsetA(k);
+        info.used_f1a_intercept(k) = true;
+    end
+
+    info.masked_signal_sse(k) = bipolarMaskedSSE( ...
+        raw(:,:,k,:),model(:,:,k,:),cal.mask(:,:,k));
+end

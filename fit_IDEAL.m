@@ -265,11 +265,6 @@ validateattributes(opts.peaksPpm,{'numeric'}, ...
     {'vector','nonempty','real','finite'},mfilename,'opts.peaksPpm');
 f_fat = double(opts.peaksPpm)*(double(opts.CF)*1e-6);
 
-if ~isfield(opts,'max_iter') || isempty(opts.max_iter)
-    opts.max_iter = 30;
-end
-max_iter = opts.max_iter;
-
 matrix_size = size(s0);
 spatial_size = idealSpatialSize(matrix_size);   % always >= 2 elements
 numvox = prod(spatial_size);
@@ -287,10 +282,59 @@ if isempty(f0)
     f0 = zeros([1 numvox]);
 end
 
+% ─── 1) Configuration ────────────────────────────────────────────────────────
+% Set individual options in opts to override these defaults for one call.
+% Missing or empty fields use the values below. CF and peaksPpm are required.
 
+% Water and fat separation
+defaults.max_iter               = 30;       % Maximum IDEAL iterations
+defaults.fat_amplitudes         = [];       % Required for multiple peaks, otherwise 1
+defaults.fit_r2star             = false;    % Fit R2* instead of holding R2s fixed
+defaults.max_r2star             = [];       % Upper limit in 1/s, [] = no limit
+defaults.robust_fit             = false;    % Check field updates and stabilize fitted R2* amplitudes
+defaults.initial_echoes         = [];       % Early echoes for a second initial field map, [] = off
 
-defaults = idealDefaultOptions(numte);
-known = [fieldnames(defaults); {'CF';'peaksPpm';'max_iter'}];
+% Amplitude stabilization with fit_r2star and robust_fit enabled
+defaults.amplitude_ridge        = 1e-4;     % Relative ridge regularization
+defaults.max_amplitude_ratio    = 5;        % Refit trigger, Inf disables the refit
+defaults.amplitude_error_budget = 0.05;     % Allowed SSE increase as a fraction of signal energy
+
+% GPU processing
+defaults.use_gpu                = false;    % Fit voxels in GPU chunks
+defaults.gpu_chunk_bytes        = [];       % Input bytes per chunk, [] = automatic
+
+% Progress reporting
+defaults.show_progress          = true;     % Print progress in the Command Window
+defaults.progress_interval      = 2;        % Seconds between routine updates
+
+% Bipolar readout correction
+defaults.fit_bipolar           = false;     % Fit alternating odd/even phase
+defaults.bipolar_readout_dim   = 1;         % Readout dimension of s0
+defaults.bipolar_mask          = [];        % Spatial mask, [] = automatic
+defaults.bipolar_phase0        = [];        % [rad/voxel, rad], [] = automatic
+defaults.bipolar_per_slice     = false;     % Fit a separate intercept per slice
+defaults.bipolar_shared_slope  = true;      % Share one slope in per-slice mode
+
+% Bipolar phase estimation
+defaults.bipolar_echo_index       = 2;      % Center echo of the initial triplet
+defaults.bipolar_max_slope        = 0.1;    % Slope limit in rad/voxel
+defaults.bipolar_outer_iterations = 1;      % Maximum phase refinement steps
+defaults.bipolar_init_voxels      = 512;    % Sample size for the profile search
+
+% Automatic bipolar calibration
+defaults.bipolar_calibrate                         = false;        % Estimate a water-rich mask
+defaults.bipolar_calibration_echoes                = min(5,numte); % First echoes to use
+defaults.bipolar_calibration_iterations            = 30;           % Iterations per calibration fit
+defaults.bipolar_calibration_preliminary_threshold = 0.85;         % First-pass water fraction
+defaults.bipolar_calibration_water_threshold       = 0.90;         % Final water fraction
+
+% Internal progress state for recursive calls
+defaults.progress_label = 'IDEAL fitting';
+defaults.internal_call_ = false;
+
+% Check option names before applying defaults
+known = [fieldnames(defaults); {'CF';'peaksPpm'}];
+
 unknown = setdiff(fieldnames(opts),known);   % case-sensitive, like field access
 for k = 1:numel(unknown)
     hint = idealClosestOption(unknown{k},known);
@@ -313,6 +357,8 @@ for k = 1:numel(names)
 end
 
 progress_top_level = ~opts.internal_call_;
+
+max_iter = opts.max_iter;
 
 % All subsequent recursive calls inherit this flag.
 opts.internal_call_ = true;
@@ -2136,41 +2182,6 @@ function spatial_size = idealSpatialSize(matrix_size)
     if isscalar(spatial_size)
         spatial_size = [spatial_size 1];
     end
-
-function defaults = idealDefaultOptions(numte)
-    % Every recognized option and its default. An option missing from opts, or
-    % supplied empty, takes this value. Adding an option here also makes its
-    % name valid for the unknown-option check.
-    defaults = struct( ...
-        'use_gpu',                false, ...
-        'gpu_chunk_bytes',        [], ...
-        'show_progress',          true, ...
-        'progress_interval',      2, ...
-        'progress_label',         'IDEAL fitting', ...
-        'internal_call_',         false, ...
-        'fat_amplitudes',         [], ...
-        'fit_r2star',             false, ...
-        'robust_fit',             false, ...
-        'initial_echoes',         [], ...
-        'max_r2star',             [], ...
-        'amplitude_ridge',        1e-4, ...
-        'max_amplitude_ratio',    5, ...
-        'amplitude_error_budget', 0.05, ...
-        'fit_bipolar',            false, ...
-        'bipolar_readout_dim',    1, ...
-        'bipolar_mask',           [], ...
-        'bipolar_phase0',         [], ...
-        'bipolar_echo_index',     2, ...
-        'bipolar_max_slope',      0.1, ...
-        'bipolar_outer_iterations', 1, ...
-        'bipolar_init_voxels',    512, ...
-        'bipolar_per_slice',      false, ...
-        'bipolar_shared_slope',   true, ...
-        'bipolar_calibrate',      false, ...
-        'bipolar_calibration_echoes', min(5,numte), ...
-        'bipolar_calibration_iterations', 30, ...
-        'bipolar_calibration_water_threshold', 0.90, ...
-        'bipolar_calibration_preliminary_threshold', 0.85);
 
 function hint = idealClosestOption(name,known)
     % Case-only differences first (fit_r2Star), then small spelling errors

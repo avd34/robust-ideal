@@ -346,29 +346,63 @@ if progress_top_level
     idealProgress(opts,true,'Starting fit (%d voxels, %d echoes)',numvox,numte);
 end
 if opts.fit_bipolar
+    choices = {[]};
     if opts.bipolar_calibrate
         idealProgress(opts,true,'Bipolar calibration: estimating readout phase');
-        [opts.bipolar_mask,calibration] = bipolarCalibrateMask( ...
+        [choices,common] = bipolarCalibrateMask( ...
             s0,t,f_fat,f0,R2s,opts,matrix_size);
         opts.bipolar_calibrate = false;
     end
-    if opts.bipolar_per_slice
-        if opts.bipolar_shared_slope && exist('calibration','var') && ...
-                any(~calibration.refined_borrowed_slices)
 
-            [water,fat,freq,iter,model,R2s_fit,bipolar,ill_conditioned] = ...
-                fitBipolarSharedCandidates(s0,t,f_fat,f0,R2s,max_iter, ...
-                    opts,matrix_size,calibration);
+    bestSSE = inf;
+    if numel(choices)>1
+        rawFlat = reshape(gather(s0),[],numte);
+    end
+    for k = 1:numel(choices)
+        calibration = choices{k};
+        if ~isempty(calibration)
+            opts.bipolar_mask = calibration.mask;
+        end
+
+        if opts.bipolar_per_slice
+            if opts.bipolar_shared_slope && ~isempty(calibration) && ...
+                    any(~calibration.refined_borrowed_slices)
+                [water,fat,freq,iter,model,R2s_fit,bipolar,ill_conditioned] = ...
+                    fitBipolarSharedCandidates(s0,t,f_fat,f0,R2s,max_iter, ...
+                        opts,matrix_size,calibration);
+            else
+                [water,fat,freq,iter,model,R2s_fit,bipolar,ill_conditioned] = ...
+                    fitBipolarPerSlice(s0,t,f_fat,f0,R2s,max_iter,opts,matrix_size);
+            end
         else
             [water,fat,freq,iter,model,R2s_fit,bipolar,ill_conditioned] = ...
-                fitBipolarPerSlice(s0,t,f_fat,f0,R2s,max_iter,opts,matrix_size);
+                fitBipolar(s0,t,f_fat,f0,R2s,max_iter,opts,matrix_size);
         end
-    else
-        [water,fat,freq,iter,model,R2s_fit,bipolar,ill_conditioned] = fitBipolar( ...
-            s0,t,f_fat,f0,R2s,max_iter,opts,matrix_size);
+        if ~isempty(calibration)
+            bipolar.calibration = calibration;
+        end
+
+        if numel(choices)>1
+            modelFlat = reshape(model,[],numte);
+            sse = 0;
+            for echo = 1:numte
+                residual = double(rawFlat(common,echo)) - ...
+                    double(modelFlat(common,echo));
+                sse = sse + sum(abs(residual).^2);
+            end
+            clear modelFlat residual
+            if isfinite(sse) && sse<bestSSE
+                bestSSE = sse;
+                winner = {water,fat,freq,iter,model,R2s_fit,bipolar,ill_conditioned};
+            end
+        end
     end
-    if exist('calibration','var')
-        bipolar.calibration = calibration;
+    if numel(choices)>1
+        if ~isfinite(bestSSE)
+            error('fit_IDEAL:BipolarCalibrationSSE', ...
+                'No calibration candidate produced a finite common-mask SSE.');
+        end
+        [water,fat,freq,iter,model,R2s_fit,bipolar,ill_conditioned] = winner{:};
     end
     if progress_top_level
         idealProgress(opts,true,'Bipolar fit complete');
@@ -820,7 +854,7 @@ model = p.*w+pc.*f;
 sse = sum(abs(signal-model).^2,1);
 
 
-function [mask,info] = bipolarCalibrateMask(raw,te,f_fat,f0,r20,opts,matrix_size)
+function [choices,common] = bipolarCalibrateMask(raw,te,f_fat,f0,r20,opts,matrix_size)
 % A direct water/fat fit to raw bipolar echoes mistakes the alternating
 % phase for fat. Use local spatial differences of the echo-triplet phase
 % for a rough slope; these largely cancel the constant phase of fat.
@@ -923,31 +957,24 @@ cal_opts.bipolar_mask = [];
 cal_opts.fit_r2star = false;
 cal_opts.robust_fit = false;
 cal_opts.initial_echoes = [];
-cal_opts.progress_label = 'Bipolar calibration / first IDEAL pass';
-idealProgress(opts,true, ...
-    'Bipolar calibration: first IDEAL pass (%d echoes)',cal_echoes);
-first_signal = bipolarCalibrationCorrect( ...
-    flat,spatial_size,cal_echoes,index,initial_coeff);
-[first_water,first_fat] = fit_IDEAL(first_signal,te(1:cal_echoes),f0,r20,cal_opts);
-
-
-clear first_signal
-first_fraction = abs(first_water)./(abs(first_water)+abs(first_fat)+eps);
-preliminary = base_mask & isfinite(first_fraction(:)) & ...
-    first_fraction(:)>=opts.bipolar_calibration_preliminary_threshold;
-intercept_search_used = false;
-if nnz(preliminary)<max(16,ceil(0.01*nnz(base_mask))) && ...
-        isempty(opts.bipolar_phase0)
-    % A large true intercept can leave almost no apparent water under the
-    % zero-intercept bootstrap. Score a few intercepts with a short IDEAL
-    % fit on a spatially spread sample, then repeat the first pass.
-    idealProgress(opts,true,'Bipolar calibration: searching phase intercept');
-    initial_coeff(2) = bipolarCalibrationIntercept( ...
+common = base_mask;
+choices = {};
+useC33 = opts.bipolar_per_slice && opts.bipolar_shared_slope && ...
+    isempty(opts.bipolar_phase0);
+candidates = initial_coeff(2);
+if useC33
+    ranked = bipolarCalibrationIntercept( ...
         flat,te,f_fat,f0,r20,index,base_mask,initial_coeff(1), ...
-        cal_echoes,opts.bipolar_calibration_iterations,cal_opts);
-    intercept_search_used = true;
-    idealProgress(opts,true,'Bipolar calibration: repeating the first IDEAL pass');
-    cal_opts.progress_label = 'Bipolar calibration / repeated first pass';
+        cal_echoes,opts.bipolar_calibration_iterations,cal_opts,33);
+    ranked = ranked(ranked~=0);
+    candidates = [0 ranked(1:min(4,numel(ranked)))];
+end
+
+for k = 1:numel(candidates)
+    initial_coeff(2) = candidates(k);
+    cal_opts.progress_label = 'Bipolar calibration / first IDEAL pass';
+    idealProgress(opts,true, ...
+        'Bipolar calibration: first IDEAL pass (%d echoes)',cal_echoes);
     first_signal = bipolarCalibrationCorrect( ...
         flat,spatial_size,cal_echoes,index,initial_coeff);
     [first_water,first_fat] = fit_IDEAL(first_signal,te(1:cal_echoes),f0,r20,cal_opts);
@@ -957,137 +984,171 @@ if nnz(preliminary)<max(16,ceil(0.01*nnz(base_mask))) && ...
     first_fraction = abs(first_water)./(abs(first_water)+abs(first_fat)+eps);
     preliminary = base_mask & isfinite(first_fraction(:)) & ...
         first_fraction(:)>=opts.bipolar_calibration_preliminary_threshold;
-end
-if nnz(preliminary)<16
-    error('fit_IDEAL:BipolarCalibrationWater', ...
-        ['The first calibration fit found fewer than 16 water-rich voxels. ', ...
-         'Check the field seed, fat spectrum, or opts.bipolar_phase0.']);
-end
-readout_positions = unique(index(preliminary));
-readout_span = 0;
-if ~isempty(readout_positions)
-    readout_span = readout_positions(end)-readout_positions(1)+1;
-end
-enough_coverage = numel(readout_positions)>=max(8, ...
-    ceil(0.20*spatial_size(opts.bipolar_readout_dim))) && ...
-    readout_span>=ceil(0.25*spatial_size(opts.bipolar_readout_dim));
-if enough_coverage
-    idealProgress(opts,true,'Bipolar calibration: refining the readout phase');
-    shared_refined = bipolarInitialPhase( ...
-        flat,te,frequency,preliminary,index,opts);
-else
-    shared_refined = initial_coeff;
-end
-if ~all(isfinite(shared_refined))
-    shared_refined = initial_coeff;
-end
-refined_coeff = shared_refined;
-borrowed = false;
-if opts.bipolar_per_slice
-    nx = spatial_size(1);
-    ny = spatial_size(2);
-    nz = spatial_size(3);
-    slice_voxels = nx*ny;
-    readout_length = spatial_size(opts.bipolar_readout_dim);
-    minimum_voxels = max(16,ceil(0.02*slice_voxels));
-    minimum_positions = max(8,ceil(0.20*readout_length));
-    minimum_span = ceil(0.25*readout_length);
-    local_index = bipolarReadoutIndex([nx ny],opts.bipolar_readout_dim);
-    local_coeff = nan(nz,2);
-    reliable = false(nz,1);
-    for slice = 1:nz
-        range = (slice-1)*slice_voxels+(1:slice_voxels);
-        local_mask = reshape(preliminary(range),[nx ny]);
-        if opts.bipolar_readout_dim==1
-            positions = find(any(local_mask,2));
-        else
-            positions = find(any(local_mask,1));
-        end
-        span = 0;
-        if ~isempty(positions)
-            span = positions(end)-positions(1)+1;
-        end
-        reliable(slice) = nnz(local_mask)>=minimum_voxels && ...
-            numel(positions)>=minimum_positions && span>=minimum_span;
-        if reliable(slice)
-            local_coeff(slice,:) = bipolarInitialPhase( ...
-                flat(range,:),te,frequency(range), ...
-                preliminary(range),local_index,opts);
+    intercept_search_used = useC33;
+    if ~useC33 && nnz(preliminary)<max(16,ceil(0.01*nnz(base_mask))) && ...
+            isempty(opts.bipolar_phase0)
+        % A large true intercept can leave almost no apparent water under the
+        % zero-intercept bootstrap. Score a few intercepts with a short IDEAL
+        % fit on a spatially spread sample, then repeat the first pass.
+        idealProgress(opts,true,'Bipolar calibration: searching phase intercept');
+        initial_coeff(2) = bipolarCalibrationIntercept( ...
+            flat,te,f_fat,f0,r20,index,base_mask,initial_coeff(1), ...
+            cal_echoes,opts.bipolar_calibration_iterations,cal_opts,9);
+        intercept_search_used = true;
+        idealProgress(opts,true,'Bipolar calibration: repeating the first IDEAL pass');
+        cal_opts.progress_label = 'Bipolar calibration / repeated first pass';
+        first_signal = bipolarCalibrationCorrect( ...
+            flat,spatial_size,cal_echoes,index,initial_coeff);
+        [first_water,first_fat] = fit_IDEAL(first_signal,te(1:cal_echoes),f0,r20,cal_opts);
 
-            if opts.bipolar_shared_slope && all(isfinite(local_coeff(slice,:)))
-                local_coeff(slice,2) = bipolarChooseIntercept( ...
-                    flat(range,:),te,frequency(range),decay(range), ...
-                    local_index,preliminary(range),local_coeff(slice,:), ...
-                    cal_echoes,cal_opts);
-            end
-        end
+
+        clear first_signal
+        first_fraction = abs(first_water)./(abs(first_water)+abs(first_fat)+eps);
+        preliminary = base_mask & isfinite(first_fraction(:)) & ...
+            first_fraction(:)>=opts.bipolar_calibration_preliminary_threshold;
     end
-    anchors = find(reliable & all(isfinite(local_coeff),2));
-    borrowed = true(nz,1);
-    if ~isempty(anchors)
-        borrowed(anchors) = false;
-        if numel(anchors)==1
-            refined_coeff = repmat(local_coeff(anchors,:),nz,1);
-        else
-            target = (1:nz).';
-            refined_coeff = zeros(nz,2);
-            refined_coeff(:,1) = interp1(anchors,local_coeff(anchors,1), ...
-                target,'linear','extrap');
-            if opts.bipolar_shared_slope
-                unwrapped_intercept = unwrap(2*local_coeff(anchors,2))/2;
-            else
-                unwrapped_intercept = unwrap(4*local_coeff(anchors,2))/4;
-            end
-            refined_coeff(:,2) = interp1(anchors,unwrapped_intercept, ...
-                target,'linear','extrap');
-            refined_coeff(target<anchors(1),:) = ...
-                repmat([local_coeff(anchors(1),1), ...
-                unwrapped_intercept(1)],nnz(target<anchors(1)),1);
-            refined_coeff(target>anchors(end),:) = ...
-                repmat([local_coeff(anchors(end),1), ...
-                unwrapped_intercept(end)],nnz(target>anchors(end)),1);
+    if nnz(preliminary)<16
+        if useC33
+            continue
         end
+        error('fit_IDEAL:BipolarCalibrationWater', ...
+            ['The first calibration fit found fewer than 16 water-rich voxels. ', ...
+             'Check the field seed, fat spectrum, or opts.bipolar_phase0.']);
+    end
+    readout_positions = unique(index(preliminary));
+    readout_span = 0;
+    if ~isempty(readout_positions)
+        readout_span = readout_positions(end)-readout_positions(1)+1;
+    end
+    enough_coverage = numel(readout_positions)>=max(8, ...
+        ceil(0.20*spatial_size(opts.bipolar_readout_dim))) && ...
+        readout_span>=ceil(0.25*spatial_size(opts.bipolar_readout_dim));
+    if enough_coverage
+        idealProgress(opts,true,'Bipolar calibration: refining the readout phase');
+        shared_refined = bipolarInitialPhase( ...
+            flat,te,frequency,preliminary,index,opts);
     else
-        refined_coeff = repmat(shared_refined,nz,1);
+        shared_refined = initial_coeff;
     end
+    if ~all(isfinite(shared_refined))
+        shared_refined = initial_coeff;
+    end
+    refined_coeff = shared_refined;
+    borrowed = false;
+    if opts.bipolar_per_slice
+        nx = spatial_size(1);
+        ny = spatial_size(2);
+        nz = spatial_size(3);
+        slice_voxels = nx*ny;
+        readout_length = spatial_size(opts.bipolar_readout_dim);
+        minimum_voxels = max(16,ceil(0.02*slice_voxels));
+        minimum_positions = max(8,ceil(0.20*readout_length));
+        minimum_span = ceil(0.25*readout_length);
+        local_index = bipolarReadoutIndex([nx ny],opts.bipolar_readout_dim);
+        local_coeff = nan(nz,2);
+        reliable = false(nz,1);
+        for slice = 1:nz
+            range = (slice-1)*slice_voxels+(1:slice_voxels);
+            local_mask = reshape(preliminary(range),[nx ny]);
+            if opts.bipolar_readout_dim==1
+                positions = find(any(local_mask,2));
+            else
+                positions = find(any(local_mask,1));
+            end
+            span = 0;
+            if ~isempty(positions)
+                span = positions(end)-positions(1)+1;
+            end
+            reliable(slice) = nnz(local_mask)>=minimum_voxels && ...
+                numel(positions)>=minimum_positions && span>=minimum_span;
+            if reliable(slice)
+                local_coeff(slice,:) = bipolarInitialPhase( ...
+                    flat(range,:),te,frequency(range), ...
+                    preliminary(range),local_index,opts);
+
+                if opts.bipolar_shared_slope && all(isfinite(local_coeff(slice,:)))
+                    local_coeff(slice,2) = bipolarChooseIntercept( ...
+                        flat(range,:),te,frequency(range),decay(range), ...
+                        local_index,preliminary(range),local_coeff(slice,:), ...
+                        cal_echoes,cal_opts);
+                end
+            end
+        end
+        anchors = find(reliable & all(isfinite(local_coeff),2));
+        borrowed = true(nz,1);
+        if ~isempty(anchors)
+            borrowed(anchors) = false;
+            if numel(anchors)==1
+                refined_coeff = repmat(local_coeff(anchors,:),nz,1);
+            else
+                target = (1:nz).';
+                refined_coeff = zeros(nz,2);
+                refined_coeff(:,1) = interp1(anchors,local_coeff(anchors,1), ...
+                    target,'linear','extrap');
+                if opts.bipolar_shared_slope
+                    unwrapped_intercept = unwrap(2*local_coeff(anchors,2))/2;
+                else
+                    unwrapped_intercept = unwrap(4*local_coeff(anchors,2))/4;
+                end
+                refined_coeff(:,2) = interp1(anchors,unwrapped_intercept, ...
+                    target,'linear','extrap');
+                refined_coeff(target<anchors(1),:) = ...
+                    repmat([local_coeff(anchors(1),1), ...
+                    unwrapped_intercept(1)],nnz(target<anchors(1)),1);
+                refined_coeff(target>anchors(end),:) = ...
+                    repmat([local_coeff(anchors(end),1), ...
+                    unwrapped_intercept(end)],nnz(target>anchors(end)),1);
+            end
+        else
+            refined_coeff = repmat(shared_refined,nz,1);
+        end
+    end
+    clear first_signal first_water first_fat first_fraction
+    idealProgress(opts,true, ...
+        'Bipolar calibration: second IDEAL pass (%d echoes)',cal_echoes);
+    cal_opts.progress_label = 'Bipolar calibration / second IDEAL pass';
+    second_signal = bipolarCalibrationCorrect( ...
+        flat,spatial_size,cal_echoes,index,refined_coeff);
+    [second_water,second_fat] = fit_IDEAL(second_signal,te(1:cal_echoes),f0,r20,cal_opts);
+
+
+    clear second_signal
+    second_fraction = abs(second_water)./(abs(second_water)+abs(second_fat)+eps);
+    mask = base_mask & isfinite(second_fraction(:)) & ...
+        second_fraction(:)>=opts.bipolar_calibration_water_threshold;
+    if nnz(mask)<16
+        if useC33
+            continue
+        end
+        error('fit_IDEAL:BipolarCalibrationWater', ...
+            ['The refined calibration fit found fewer than 16 water-rich voxels. ', ...
+             'Check the field seed, fat spectrum, or water threshold.']);
+    end
+    mask = reshape(mask,spatial_size);
+    idealProgress(opts,true, ...
+        'Bipolar calibration: selected %d water-rich voxels',nnz(mask));
+    info = struct('mask',mask,'mask_voxels',nnz(mask), ...
+        'initial_slope_rad_per_voxel',initial_coeff(1), ...
+        'initial_intercept_rad',initial_coeff(2), ...
+        'intercept_search_used',intercept_search_used, ...
+        'refined_slope_rad_per_voxel',refined_coeff(:,1), ...
+        'refined_intercept_rad',refined_coeff(:,2), ...
+        'shared_refined_slope_rad_per_voxel',shared_refined(1), ...
+        'shared_refined_intercept_rad',shared_refined(2), ...
+        'refined_borrowed_slices',borrowed, ...
+        'preliminary_mask_voxels',nnz(preliminary), ...
+        'initial_slice_slopes',slice_slopes, ...
+        'initial_slice_pairs',slice_pairs, ...
+        'echoes',cal_echoes, ...
+        'preliminary_water_threshold', ...
+            opts.bipolar_calibration_preliminary_threshold, ...
+        'water_threshold',opts.bipolar_calibration_water_threshold);
+    choices{end+1} = info;
 end
-clear first_signal first_water first_fat first_fraction
-idealProgress(opts,true, ...
-    'Bipolar calibration: second IDEAL pass (%d echoes)',cal_echoes);
-cal_opts.progress_label = 'Bipolar calibration / second IDEAL pass';
-second_signal = bipolarCalibrationCorrect( ...
-    flat,spatial_size,cal_echoes,index,refined_coeff);
-[second_water,second_fat] = fit_IDEAL(second_signal,te(1:cal_echoes),f0,r20,cal_opts);
-
-
-clear second_signal
-second_fraction = abs(second_water)./(abs(second_water)+abs(second_fat)+eps);
-mask = base_mask & isfinite(second_fraction(:)) & ...
-    second_fraction(:)>=opts.bipolar_calibration_water_threshold;
-if nnz(mask)<16
+if isempty(choices)
     error('fit_IDEAL:BipolarCalibrationWater', ...
-        ['The refined calibration fit found fewer than 16 water-rich voxels. ', ...
-         'Check the field seed, fat spectrum, or water threshold.']);
+        'No intercept candidate passed both calibration water thresholds.');
 end
-mask = reshape(mask,spatial_size);
-idealProgress(opts,true, ...
-    'Bipolar calibration: selected %d water-rich voxels',nnz(mask));
-info = struct('mask',mask,'mask_voxels',nnz(mask), ...
-    'initial_slope_rad_per_voxel',initial_coeff(1), ...
-    'initial_intercept_rad',initial_coeff(2), ...
-    'intercept_search_used',intercept_search_used, ...
-    'refined_slope_rad_per_voxel',refined_coeff(:,1), ...
-    'refined_intercept_rad',refined_coeff(:,2), ...
-    'shared_refined_slope_rad_per_voxel',shared_refined(1), ...
-    'shared_refined_intercept_rad',shared_refined(2), ...
-    'refined_borrowed_slices',borrowed, ...
-    'preliminary_mask_voxels',nnz(preliminary), ...
-    'initial_slice_slopes',slice_slopes, ...
-    'initial_slice_pairs',slice_pairs, ...
-    'echoes',cal_echoes, ...
-    'preliminary_water_threshold', ...
-        opts.bipolar_calibration_preliminary_threshold, ...
-    'water_threshold',opts.bipolar_calibration_water_threshold);
 
 
 function corrected = bipolarCalibrationCorrect(flat,spatial_size,numte,index,coeff)
@@ -1115,8 +1176,8 @@ end
 corrected = reshape(corrected,[spatial_size numte]);
 
 
-function intercept = bipolarCalibrationIntercept( ...
-    flat,te,f_fat,f0,r20,index,mask,slope,numte,max_iter,opts)
+function ranked = bipolarCalibrationIntercept( ...
+    flat,te,f_fat,f0,r20,index,mask,slope,numte,max_iter,opts,nGrid)
 % The fixed-field linear profile can choose a fat-biased intercept.
 % A sampled nonlinear IDEAL fit accounts for field adjustment instead.
 all_index = find(mask);
@@ -1132,21 +1193,29 @@ search_opts = opts;
 search_opts.max_iter = max_iter;
 search_opts.use_gpu = false;
 search_opts.show_progress = false;
-intercept = 0;
-best_score = inf;
-for candidate = linspace(-pi/2,pi/2,9)
-    phase = slope*readout+candidate;
+grid = linspace(-pi/2,pi/2,nGrid);
+scores = inf(size(grid));
+for j = 1:numel(grid)
+    phase = slope*readout+grid(j);
     corrected = double(signal).*exp(-1i*phase*parity);
-    [~,~,~,~,model] = fit_IDEAL(reshape(corrected,[count 1 numte]),te(1:numte),frequency,decay,search_opts);
-
-
+    [~,~,~,~,model] = fit_IDEAL(reshape(corrected,[count 1 numte]), ...
+        te(1:numte),frequency,decay,search_opts);
     residual = corrected-reshape(model,[count numte]);
-    score = mean(sum(abs(residual).^2,2)./max(energy,eps));
-    if isfinite(score) && score<best_score
-        best_score = score;
-        intercept = candidate;
-    end
+    scores(j) = mean(sum(abs(residual).^2,2)./max(energy,eps));
 end
+
+[~,order] = sort(scores);
+ranked = grid(order(isfinite(scores(order))));
+if nGrid==9
+    if isempty(ranked)
+        ranked = 0;
+    end
+    ranked = ranked(1);
+    return
+end
+% The two endpoints represent the same intercept modulo pi.
+ranked(ranked==pi/2) = -pi/2;
+ranked = unique(ranked,'stable');
 
 
 function [slope,pairs] = bipolarLocalSlope( ...

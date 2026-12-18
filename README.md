@@ -12,8 +12,7 @@ $$
 S_n =
 \left(W + F \sum_{k=1}^{K} a_k e^{i 2\pi \Delta f_k t_n}\right)
 e^{(i 2\pi f - R_2^{*})t_n}
-e^{i(-1)^{n-1}(m x + b)}
-+ \varepsilon_n .
+e^{i(-1)^{n-1}(m x + b)} + \varepsilon_n .
 $$
 
 - $W$ and $F$ are the complex water and fat amplitudes at zero echo time.
